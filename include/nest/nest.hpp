@@ -142,9 +142,9 @@ namespace nest {
                        || std::is_same_v<std::remove_cv_t<To>, unsigned char>
                        || std::is_same_v<std::remove_cv_t<To>, std::byte>
                        || std::is_same_v<std::remove_cv_t<To>, std::remove_cv_t<Source>> || requires {
-                            requires std::is_integral_v<Source> && std::is_integral_v<To>
-                                       && !( std::is_same_v<To, bool> || std::is_same_v<Source, bool> );
-                            requires std::is_same_v<std::make_unsigned_t<To>, std::make_unsigned_t<Source>>;
+                            requires std::integral<Source> && std::integral<To>
+                                       && !( std::same_as<To, bool> || std::same_as<Source, bool> );
+                            requires std::same_as<std::make_unsigned_t<To>, std::make_unsigned_t<Source>>;
                           } )
           return reinterpret_cast<To*>( std::to_address( ptr ) );
         else
@@ -169,7 +169,7 @@ namespace nest {
        *   is undefined.
        */
       template<typename To, typename From>
-        requires( !std::is_convertible_v<From, To> )
+        requires( !std::constructible_from<To, From> )
       NEST_FORCEINLINE constexpr To pointer_cast( From ptr )
       { // If the From is a pointer with element_type `void`,
         // use `launder_as` or any other conversion instead of `pointer_cast`.
@@ -178,9 +178,7 @@ namespace nest {
         using Target = std::pointer_traits<To>::element_type;
         if ( ptr == nullptr ) [[unlikely]]
           return static_cast<To>( nullptr );
-        // The std::convertible_to will also require implicit conversion,
-        // but it's too strict.
-        if constexpr ( requires { static_cast<To>( ptr ); } )
+        if constexpr ( std::is_constructible_v<From, To> )
           return static_cast<To>( ptr );
         else if constexpr ( requires { static_cast<To>( std::to_address( ptr ) ); } )
           return static_cast<To>( std::to_address( ptr ) );
@@ -266,7 +264,7 @@ namespace nest {
 
       protected:
         template<typename... Args>
-          requires std::is_constructible_v<Alloc, Args...>
+          requires std::constructible_from<Alloc, Args...>
         constexpr AllocatorCell( Args&&... args )
           noexcept( std::is_nothrow_constructible<Alloc, Args...>::value )
           : alloc_ { std::forward<Args>( args )... }
@@ -2842,7 +2840,7 @@ namespace nest {
 
     // Convert an empty block into a hollow block.
     template<typename... Args>
-      requires std::is_constructible_v<Tp, Args...>
+      requires std::constructible_from<Tp, Args...>
     NEST_FORCEINLINE constexpr iterator fill_blank( Chunk blank, Args&&... args )
     {
       assert( blank->occupied == 0 );
