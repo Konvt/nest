@@ -138,12 +138,12 @@ namespace nest {
       {
         static_assert( !std::is_void_v<To>, "launder_as cannot produce a void*" );
         using Source = std::pointer_traits<From>::element_type;
-        if constexpr ( std::is_same_v<std::decay_t<To>, char>
-                       || std::is_same_v<std::decay_t<To>, unsigned char>
-                       || std::is_same_v<std::decay_t<To>, std::byte>
-                       || std::is_same_v<std::decay_t<To>, std::decay_t<Source>> || requires {
+        if constexpr ( std::is_same_v<std::remove_cv_t<To>, char>
+                       || std::is_same_v<std::remove_cv_t<To>, unsigned char>
+                       || std::is_same_v<std::remove_cv_t<To>, std::byte>
+                       || std::is_same_v<std::remove_cv_t<To>, std::remove_cv_t<Source>> || requires {
                             requires std::is_integral_v<Source> && std::is_integral_v<To>
-                                       && !( std::is_same_v<To, bool> || std::is_same_v<From, bool> );
+                                       && !( std::is_same_v<To, bool> || std::is_same_v<Source, bool> );
                             requires std::is_same_v<std::make_unsigned_t<To>, std::make_unsigned_t<Source>>;
                           } )
           return reinterpret_cast<To*>( std::to_address( ptr ) );
