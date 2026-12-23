@@ -322,7 +322,7 @@ namespace nest {
         using scheme_type = std::array<size_type, sizeof...( Fields ) + 2>;
 
         static constexpr size_type alignment =
-          std::max( { alignof( T ), alignof( Field ), alignof( Fields )... } );
+          (std::ranges::max)( { alignof( T ), alignof( Field ), alignof( Fields )... } );
 
         struct alignas( alignment ) value_type {};
         static_assert( std::is_trivially_destructible_v<value_type> );
@@ -394,7 +394,7 @@ namespace nest {
         /// @return std::array Return all the SoA array offsets except for T. The offset of T is always 0.
         static constexpr auto split( size_type count ) noexcept
         {
-          std::array<size_type, sizeof...( Fields ) + 2> scheme;
+          scheme_type scheme;
           std::ranges::fill( scheme, count );
           return split( scheme );
         }
@@ -403,7 +403,7 @@ namespace nest {
         // Return the allocation size (in bytes).
         static constexpr size_type allocation( size_type count ) noexcept
         {
-          std::array<size_type, sizeof...( Fields ) + 2> scheme;
+          scheme_type scheme;
           std::ranges::fill( scheme, count );
           return allocation( scheme );
         }

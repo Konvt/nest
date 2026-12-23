@@ -660,7 +660,7 @@ int main()
     hive.sort();
     std::println( "Ascending:  {}", hive );
 
-    hive.sort( std::greater<int>() );
+    hive.sort( std::greater<>() );
     std::println( "Descending: {}", hive );
   }
   {
@@ -721,7 +721,7 @@ int main()
     auto benchmark            = [=]( auto& container, auto rem ) {
       const auto t0 { std::chrono::high_resolution_clock::now() };
       auto it { container.cbegin() };
-      for ( auto n { 0 }; n != iterations; ++n )
+      for ( auto n { 0u }; n != iterations; ++n )
         container.insert( it, n );
       while ( container.size() )
         container.erase( container.begin() );
