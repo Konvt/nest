@@ -15,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <ranges>
 #include <span>
 #include <type_traits>
@@ -313,45 +314,43 @@ namespace nest {
         constexpr Alloc get_allocator() const noexcept { return alloc_; }
       };
 
-      template<typename T, typename Field, typename... Fields>
+      template<typename First, typename Second, typename... Rests>
       struct SoALayout {
         using size_type   = std::size_t;
         // Used to control the number of elements in an array for different types
-        using scheme_type = std::array<size_type, sizeof...( Fields ) + 2>;
+        using scheme_type = std::array<size_type, sizeof...( Rests ) + 2>;
 
-        static constexpr size_type alignment =
-          (std::ranges::max)( { alignof( T ), alignof( Field ), alignof( Fields )... } );
+        static constexpr size_type alignment = alignof( First );
 
         struct alignas( alignment ) value_type {};
         static_assert( std::is_trivially_destructible_v<value_type> );
 
         template<typename Alloc>
         using rebind_alloc = std::allocator_traits<Alloc>::template rebind_alloc<value_type>;
+        template<typename Alloc>
+        using rebind_traits = std::allocator_traits<Alloc>::template rebind_traits<value_type>;
 
       private:
-        static constexpr size_type align_to( size_type num_bytes, size_type align ) noexcept
-        {
-          const auto remainder = num_bytes % align;
-          return remainder == 0 ? num_bytes : num_bytes + align - remainder;
-        }
+        /// @param alignment It must be a power of 2.
+        static constexpr size_type padding( size_type current, size_type base, size_type alignment ) noexcept
+        { return -( base + current ) & ( alignment - 1 ); }
 
       public:
-        /// @return std::array Return all the SoA array offsets except for T. The offset of T is always 0.
-        static constexpr auto split( scheme_type scheme ) noexcept
+        /// @return std::array Return all the SoA array offsets except for First.
+        ///         The offset of First is always 0.
+        static constexpr auto split( const scheme_type& scheme, std::uintptr_t base ) noexcept
         {
-          std::array<size_type, 1 + sizeof...( Fields )> layout;
+          std::array<size_type, 1 + sizeof...( Rests )> layout;
 
-          size_type current      = sizeof( T ) * scheme[0];
-          size_type index        = 0;
+          size_type current      = sizeof( First ) * scheme[0];
+          size_type layout_index = 0;
           size_type scheme_index = 1;
 
-          current         = align_to( current, alignof( Field ) );
-          layout[index++] = current;
-          current += sizeof( Field ) * scheme[scheme_index++];
+          layout[layout_index++] = ( current += padding( current, base, alignof( Second ) ) );
+          current += sizeof( Second ) * scheme[scheme_index++];
 
-          ( ( current         = align_to( current, alignof( Fields ) ),
-              layout[index++] = current,
-              current += sizeof( Fields ) * scheme[scheme_index++] ),
+          ( ( layout[layout_index++] = ( current += padding( current, base, alignof( Rests ) ) ),
+              current += sizeof( Rests ) * scheme[scheme_index++] ),
             ... );
 
           return layout;
@@ -359,19 +358,31 @@ namespace nest {
         // Precondition:
         // * The allocation size represented by count is representable by `size_type`.
         // Return the allocation size (in bytes).
-        static constexpr size_type allocation( scheme_type scheme ) noexcept
+        static constexpr size_type allocation( const scheme_type& scheme ) noexcept
         {
-          size_type current      = sizeof( T ) * scheme[0];
-          size_type scheme_index = 1;
+          return [&]<std::size_t... Is>( std::index_sequence<Is...> ) noexcept {
+            constexpr size_type alignments[] { alignof( Second ), alignof( Rests )... };
+            const size_type sizes[] { sizeof( Second ) * scheme[1], ( sizeof( Rests ) * scheme[Is + 2] )... };
+            // All alignments are powers of 2, so their LCM equals their maximum.
+            constexpr size_type period =
+              (std::ranges::max)( { alignof( First ), alignof( Second ), alignof( Rests )... } );
 
-          current = align_to( current, alignof( Field ) );
-          current += sizeof( Field ) * scheme[scheme_index++];
+            // Find the worst-case allocation size.
+            size_type maximum = 0;
+            for ( size_type base = 0; base < period; base += alignof( First ) )
+              maximum =
+                (std::max)( maximum,
+                            std::accumulate(
+                              std::ranges::begin( alignments ),
+                              std::ranges::end( alignments ),
+                              sizeof( First ) * scheme[0],
+                              [&, size = std::ranges::begin( sizes )]( auto acc,
+                                                                       auto alignment ) mutable noexcept {
+                                return acc + padding( acc, base, alignment ) + *( size++ );
+                              } ) );
 
-          ( ( current = align_to( current, alignof( Fields ) ),
-              current += sizeof( Fields ) * scheme[scheme_index++] ),
-            ... );
-
-          return align_to( current, alignment );
+            return ( ( maximum + sizeof( value_type ) - 1 ) / sizeof( value_type ) ) * sizeof( value_type );
+          }( std::make_index_sequence<sizeof...( Rests )>() );
         }
         template<typename Alloc>
         static constexpr auto allocate( Alloc& alloc, scheme_type scheme )
@@ -389,12 +400,13 @@ namespace nest {
                                                     allocation( scheme ) / sizeof( value_type ) );
         }
 
-        /// @return std::array Return all the SoA array offsets except for T. The offset of T is always 0.
-        static constexpr auto split( size_type count ) noexcept
+        /// @return std::array Return all the SoA array offsets except for First.
+        ///         The offset of First is always 0.
+        static constexpr auto split( size_type count, std::uintptr_t base ) noexcept
         {
           scheme_type scheme;
           std::ranges::fill( scheme, count );
-          return split( scheme );
+          return split( scheme, base );
         }
         // Precondition:
         // * The allocation size represented by count is representable by `size_type`.
@@ -1811,7 +1823,11 @@ namespace nest {
             if ( borrowed != nullptr ) {
               indirect_sort( details::utils::pointer_cast<Tp**>( borrowed->element ),
                              details::utils::pointer_cast<Ordinal*>(
-                               borrowed->element + BufferLayout::split( occupied_ ).front() ),
+                               borrowed->element
+                               + BufferLayout::split( occupied_,
+                                                      reinterpret_cast<std::uintptr_t>(
+                                                        details::utils::pointer_cast<void*>( borrowed ) ) )
+                                   .front() ),
                              std::move( comp ) );
               return;
             }
@@ -1822,8 +1838,12 @@ namespace nest {
           details::utils::ensure(
             [&] {
               indirect_sort( details::utils::pointer_cast<Tp**>( allocated ),
-                             reinterpret_cast<Ordinal*>( details::utils::pointer_cast<std::byte*>( allocated )
-                                                         + BufferLayout::split( occupied_ ).front() ),
+                             reinterpret_cast<Ordinal*>(
+                               details::utils::pointer_cast<std::byte*>( allocated )
+                               + BufferLayout::split( occupied_,
+                                                      reinterpret_cast<std::uintptr_t>(
+                                                        details::utils::pointer_cast<void*>( allocated ) ) )
+                                   .front() ),
                              std::move( comp ) );
             },
             [&] { BufferLayout::deallocate( buffer_alloc, allocated, occupied_ ); } );
@@ -2276,10 +2296,14 @@ namespace nest {
     static Chunk allocate( BlockAlloc& block_alloc, AreaAlloc& area_alloc, size_type cap )
     {
       const typename Layout::scheme_type scheme { cap, cap + 1u };
+      const auto element = Layout::allocate( area_alloc, scheme );
       // Since the Entry contains a Index type aligned with the Skipfield,
       // padding is always zero under any circumstances.
-      assert( Layout::split( scheme ).front() == cap * sizeof( Entry ) );
-      const auto element = Layout::allocate( area_alloc, scheme );
+      const auto skipfield_offset =
+        Layout::split( scheme,
+                       reinterpret_cast<std::uintptr_t>( details::utils::pointer_cast<void*>( element ) ) )
+          .front();
+      assert( skipfield_offset == cap * sizeof( Entry ) );
       return details::utils::attempt(
         [&] {
           auto block = std::allocator_traits<BlockAlloc>::allocate( block_alloc, 1 );
@@ -2313,12 +2337,12 @@ namespace nest {
             std::construct_at( details::utils::pointer_cast<Entry*>( element ) );
           if constexpr ( std::is_class_v<Ramp> && !std::is_constructible_v<Ramp, Skipfield*> )
             std::construct_at( reinterpret_cast<Skipfield*>(
-              details::utils::pointer_cast<std::byte*>( element ) + Layout::split( scheme ).front() ) );
+              details::utils::pointer_cast<std::byte*>( element ) + skipfield_offset ) );
           block->element   = details::utils::pointer_cast<Item>( element );
           block->skipfield = details::utils::pointer_cast<Ramp>(
             details::utils::pointer_cast<typename std::pointer_traits<Ramp>::template rebind<std::byte>>(
               element )
-            + Layout::split( scheme ).front() );
+            + skipfield_offset );
 
           // We want to always increment element_ unconditionally when the Iterator is incremented,
           // and then check for out-of-bounds,
