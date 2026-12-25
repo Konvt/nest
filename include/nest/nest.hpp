@@ -488,16 +488,18 @@ namespace nest {
       { static_assert( std::is_constructible_v<Tp, Args...> ); }
     };
 
-    using Layout    = details::utils::SoALayout<Entry, Skipfield>;
-    using AreaAlloc = Layout::template rebind_alloc<Alloc>;
-    using Item =
-      std::pointer_traits<typename std::allocator_traits<AreaAlloc>::pointer>::template rebind<Entry>;
-    using Ramp =
-      std::pointer_traits<typename std::allocator_traits<AreaAlloc>::pointer>::template rebind<Skipfield>;
-
     struct Block;
-    using BlockAlloc = std::allocator_traits<Alloc>::template rebind_alloc<Block>;
-    using Chunk      = std::allocator_traits<BlockAlloc>::pointer;
+
+    using Item =
+      std::pointer_traits<typename std::allocator_traits<Alloc>::void_pointer>::template rebind<Entry>;
+    using Ramp =
+      std::pointer_traits<typename std::allocator_traits<Alloc>::void_pointer>::template rebind<Skipfield>;
+    using Chunk =
+      std::pointer_traits<typename std::allocator_traits<Alloc>::void_pointer>::template rebind<Block>;
+    // The practice of binding from void_pointer is referenced from:
+    // clang-format off
+    // https://github.com/llvm/llvm-project/blob/1a98fb58f43874e338abf1510f2e3620d2d0f89a/libcxx/include/__hash_table#L641
+    // clang-format on
 
     // This type is merely used as a parameter and has no actual meaning.
     struct BiList {
@@ -531,6 +533,18 @@ namespace nest {
       // nullptr marks the end of the hollow chain.
       Chunk next_hollow = nullptr;
     };
+
+    using Layout    = details::utils::SoALayout<Block, Entry, Skipfield>;
+    using AreaAlloc = Layout::template rebind_alloc<Alloc>;
+    // We bind it this way because `SoALayout` directly uses the alignment of the first type
+    // as the base alignment for allocating memory blocks,
+    // but the `Block` needs a pointer to a recursive type.
+    // If we do not bind it to `void_pointer`, we will inevitably end up instantiating an incomplete type.
+    static_assert(
+      std::is_same_v<Chunk,
+                     typename std::pointer_traits<
+                       typename std::allocator_traits<AreaAlloc>::pointer>::template rebind<Block>>,
+      "allocator does not rebind pointers consistently with pointer_traits" );
 
     static constexpr auto max_default_capacity() noexcept
     { // Capacity limit calculation follows the reference implementation of P0447 (plf::hive).
@@ -968,9 +982,8 @@ namespace nest {
       : Hive( block_limits, alloc )
     {
       if ( count > 0 ) {
-        BlockAlloc block_alloc { this->allocator() };
         AreaAlloc area_alloc { this->allocator() };
-        auto [blanks, total_capacity] = reserve_for( block_alloc, area_alloc, count, block_limits );
+        auto [blanks, total_capacity] = reserve_for( area_alloc, count, block_limits );
         details::utils::attempt(
           [&] {
             do {
@@ -1013,8 +1026,8 @@ namespace nest {
           },
           [&] {
             if ( blanks != nullptr )
-              discard( block_alloc, area_alloc, blanks );
-            eliminate( block_alloc, area_alloc, head_ );
+              discard( area_alloc, blanks );
+            eliminate( area_alloc, head_ );
             occupied_ = 0;
             capacity_ = 0;
           } );
@@ -1062,10 +1075,8 @@ namespace nest {
     Hive( const Hive& other, const std::type_identity_t<Alloc>& alloc ) : Hive( alloc )
     {
       if ( other.head_ != nullptr ) {
-        BlockAlloc block_alloc { this->allocator() };
         AreaAlloc area_alloc { this->allocator() };
-        auto [list, new_capacity] = rebuild_from( block_alloc,
-                                                  area_alloc,
+        auto [list, new_capacity] = rebuild_from( area_alloc,
                                                   other.cbegin(),
                                                   other.size(),
                                                   HiveLimits( min_capacity_, max_capacity_ ) );
@@ -1089,13 +1100,9 @@ namespace nest {
         interchange( rhs );
       else if ( rhs.head_ != nullptr ) {
         assert( rhs.size() > 0 );
-        BlockAlloc block_alloc { this->allocator() };
         AreaAlloc area_alloc { this->allocator() };
-        auto [list, new_capacity] = rebuild_from( block_alloc,
-                                                  area_alloc,
-                                                  rhs.begin(),
-                                                  rhs.size(),
-                                                  HiveLimits( min_capacity_, max_capacity_ ) );
+        auto [list, new_capacity] =
+          rebuild_from( area_alloc, rhs.begin(), rhs.size(), HiveLimits( min_capacity_, max_capacity_ ) );
         if ( list->occupied < list->capacity )
           add_hollow( hollow_, list );
         head_     = list;
@@ -1115,12 +1122,11 @@ namespace nest {
     ~Hive() noexcept
     {
       if ( capacity_ > 0 ) {
-        BlockAlloc block_alloc { this->allocator() };
         AreaAlloc area_alloc { this->allocator() };
         if ( vacuum_ != nullptr )
-          discard( block_alloc, area_alloc, vacuum_ );
+          discard( area_alloc, vacuum_ );
         if ( head_ != nullptr )
-          eliminate( block_alloc, area_alloc, head_ );
+          eliminate( area_alloc, head_ );
       }
     }
 
@@ -1262,11 +1268,10 @@ namespace nest {
           attach( head_, detach( vacuum_ ) );
         } else {
           // allocate one
-          BlockAlloc block_alloc { this->allocator() };
           AreaAlloc area_alloc { this->allocator() };
-          auto blank = allocate( block_alloc, area_alloc, next_capacity() );
+          auto blank = allocate( area_alloc, next_capacity() );
           details::utils::attempt( [&] { result = fill_blank( blank, std::forward<Args>( args )... ); },
-                                   [&] { deallocate( block_alloc, area_alloc, blank ); } );
+                                   [&] { deallocate( area_alloc, blank ); } );
           capacity_ += blank->capacity;
           add_hollow( hollow_, blank );
           attach( head_, blank );
@@ -1404,10 +1409,9 @@ namespace nest {
       throw_if_exceed( new_cap );
       new_cap -= capacity_;
 
-      BlockAlloc block_alloc { this->allocator() };
       AreaAlloc area_alloc { this->allocator() };
       const auto [blanks, total_capacity] =
-        reserve_for( block_alloc, area_alloc, new_cap, { min_capacity_, max_capacity_ } );
+        reserve_for( area_alloc, new_cap, { min_capacity_, max_capacity_ } );
       concat( vacuum_, blanks );
       capacity_ += total_capacity;
     }
@@ -1416,9 +1420,8 @@ namespace nest {
     {
       if ( vacuum_ == nullptr )
         return;
-      BlockAlloc block_alloc { this->allocator() };
       AreaAlloc area_alloc { this->allocator() };
-      capacity_ -= discard( block_alloc, area_alloc, vacuum_ );
+      capacity_ -= discard( area_alloc, vacuum_ );
     }
     void trim_capacity( size_type new_cap )
     { // NOTE: The standard requires complexity linear in the number of blocks deallocated.
@@ -1430,7 +1433,6 @@ namespace nest {
       if ( redundant < min_capacity_ )
         return;
 
-      BlockAlloc block_alloc { this->allocator() };
       AreaAlloc area_alloc { this->allocator() };
       for ( auto idle = vacuum_->next; idle != nullptr; ) {
         if ( idle->capacity > redundant ) {
@@ -1441,11 +1443,11 @@ namespace nest {
         redundant -= idle->capacity;
         const auto next = idle->next;
         unlink( vacuum_, idle );
-        deallocate( block_alloc, area_alloc, std::exchange( idle, next ) );
+        deallocate( area_alloc, std::exchange( idle, next ) );
       }
       if ( vacuum_->capacity <= redundant ) {
         capacity_ -= vacuum_->capacity;
-        deallocate( block_alloc, area_alloc, detach( vacuum_ ) );
+        deallocate( area_alloc, detach( vacuum_ ) );
       }
     }
 
@@ -1453,10 +1455,9 @@ namespace nest {
     {
       if ( occupied_ == capacity_ )
         return;
-      BlockAlloc block_alloc { this->allocator() };
       AreaAlloc area_alloc { this->allocator() };
       if ( vacuum_ != nullptr )
-        capacity_ -= discard( block_alloc, area_alloc, vacuum_ );
+        capacity_ -= discard( area_alloc, vacuum_ );
       if ( occupied_ == capacity_ )
         return;
 
@@ -1485,7 +1486,7 @@ namespace nest {
             else
               detach( head_ );
             capacity_ -= source->capacity;
-            deallocate( block_alloc, area_alloc, std::exchange( source, next_hollow ) );
+            deallocate( area_alloc, std::exchange( source, next_hollow ) );
             if ( source != nullptr )
               extractor = iterator::start_of( source );
           } else {
@@ -1513,10 +1514,10 @@ namespace nest {
       if ( target != nullptr && target->capacity > min_capacity_ ) {
         assert( target->next_hollow == nullptr );
         assert( target->occupied < target->capacity );
-        const auto blank = allocate( block_alloc, area_alloc, (std::max)( target->occupied, min_capacity_ ) );
+        const auto blank = allocate( area_alloc, (std::max)( target->occupied, min_capacity_ ) );
         auto hole        = Filler::from( blank );
         details::utils::attempt( [&] { transfer( hole, iterator::start_of( target ) ); },
-                                 [&] { deallocate( block_alloc, area_alloc, blank ); } );
+                                 [&] { deallocate( area_alloc, blank ); } );
         if ( blank->occupied < blank->capacity ) {
           build_hole( blank, hole.offset(), hole.rest() );
           hollow_ = blank;
@@ -1532,7 +1533,7 @@ namespace nest {
           attach( head_, blank );
         }
         purge( iterator::start_of( target ) );
-        deallocate( block_alloc, area_alloc, target );
+        deallocate( area_alloc, target );
       }
     }
 
@@ -1551,24 +1552,22 @@ namespace nest {
         return;
       }
 
-      BlockAlloc block_alloc { this->allocator() };
       AreaAlloc area_alloc { this->allocator() };
       if ( min_capacity_ > block_limits.max || max_capacity_ < block_limits.min ) {
         max_capacity_ = block_limits.max;
         min_capacity_ = block_limits.min;
         if ( vacuum_ != nullptr )
-          capacity_ -= discard( block_alloc, area_alloc, vacuum_ );
+          capacity_ -= discard( area_alloc, vacuum_ );
         if ( occupied_ == 0 || capacity_ == 0 )
           return;
         assert( head_ != nullptr );
-        auto [list, total_capacity] =
-          rebuild_from( block_alloc, area_alloc, begin(), occupied_, block_limits );
+        auto [list, total_capacity] = rebuild_from( area_alloc, begin(), occupied_, block_limits );
         std::ranges::swap( head_, list );
         hollow_ = nullptr;
         if ( head_->occupied < head_->capacity )
           add_hollow( hollow_, head_ );
         capacity_ = total_capacity;
-        eliminate( block_alloc, area_alloc, list );
+        eliminate( area_alloc, list );
         return;
       }
 
@@ -1577,7 +1576,7 @@ namespace nest {
       max_capacity_ = block_limits.max;
       min_capacity_ = block_limits.min;
       if ( vacuum_ != nullptr )
-        capacity_ -= discard_unfit( block_alloc, area_alloc, vacuum_, block_limits );
+        capacity_ -= discard_unfit( area_alloc, vacuum_, block_limits );
       if ( occupied_ == 0 || capacity_ == 0 )
         return;
 
@@ -1610,8 +1609,7 @@ namespace nest {
       details::utils::attempt(
         [&] {
           if ( head_ == nullptr ) {
-            auto [list, new_capacity] =
-              rebuild_from( block_alloc, area_alloc, extractor, num_unfit, block_limits );
+            auto [list, new_capacity] = rebuild_from( area_alloc, extractor, num_unfit, block_limits );
             if ( list->occupied < list->capacity )
               add_hollow( hollow_, list );
             head_ = list;
@@ -1627,8 +1625,7 @@ namespace nest {
             num_unfit -= num_transferred;
           }
           if ( !extractor.exhausted() ) {
-            const auto [blanks, new_capacity] =
-              reserve_for( block_alloc, area_alloc, num_unfit, block_limits );
+            const auto [blanks, new_capacity] = reserve_for( area_alloc, num_unfit, block_limits );
             capacity_ += new_capacity;
             concat( vacuum_, blanks );
 
@@ -1644,7 +1641,7 @@ namespace nest {
           assert( unfitness != nullptr );
           while ( unfitness != extractor.block_ ) {
             purge( iterator::start_of( unfitness ) );
-            deallocate( block_alloc, area_alloc, detach( unfitness ) );
+            deallocate( area_alloc, detach( unfitness ) );
           }
           // Similarly, since the transfer process has not been completed,
           // it is certain that the unfitness has not been fully accessed.
@@ -1658,7 +1655,7 @@ namespace nest {
           } while ( unfitness != nullptr );
         } );
 
-      eliminate( block_alloc, area_alloc, unfitness );
+      eliminate( area_alloc, unfitness );
     }
 
     void clear() noexcept
@@ -1804,7 +1801,10 @@ namespace nest {
         }
       } else {
         const auto dispatch_to = [&]<typename Ordinal>( std::type_identity<Ordinal> ) {
-          if constexpr ( alignof( Tp* ) <= Layout::alignment && alignof( Ordinal ) <= Layout::alignment ) {
+          // The alignment of Layout is equal to the alignment of `Block`,
+          // but `Block` stores necessary metadata and cannot be overwritten;
+          // therefore, only the latter element, namely the alignment of `Tp`, can be taken.
+          if constexpr ( alignof( Tp* ) <= alignof( Tp ) && alignof( Ordinal ) <= alignof( Tp ) ) {
             auto addresses = borrow_from( vacuum_, occupied_ * sizeof( Tp* ) );
             auto mapping   = borrow_from( vacuum_, occupied_ * sizeof( Ordinal ) );
             if ( mapping != nullptr && mapping == addresses )
@@ -1817,7 +1817,7 @@ namespace nest {
             }
           }
           using BufferLayout = details::utils::SoALayout<Tp*, Ordinal>;
-          if constexpr ( BufferLayout::alignment <= Layout::alignment ) {
+          if constexpr ( BufferLayout::alignment <= alignof( Tp ) ) {
             // If we cannot find two small memory blocks but can find one sufficiently large, use it.
             auto borrowed = borrow_from( vacuum_, BufferLayout::allocation( occupied_ ) );
             if ( borrowed != nullptr ) {
@@ -2146,8 +2146,10 @@ namespace nest {
     NEST_FORCEINLINE static constexpr Chunk borrow_from( Chunk list, size_type expected ) noexcept
     {
       for ( ; list != nullptr; list = list->next ) {
-        // we don't borrow the last dummy skipfield
-        if ( Layout::allocation( list->capacity ) >= expected )
+        // Since the padding between element and skipfield is always 0,
+        // the length of the usable bytes can be calculated directly in this way.
+        if ( sizeof( Tp ) * list->capacity + sizeof( Skipfield ) * list->capacity >= expected )
+          // we don't borrow the last dummy skipfield
           return list;
       }
       return nullptr;
@@ -2293,93 +2295,89 @@ namespace nest {
         build_hole( block, pos, length );
     }
 
-    static Chunk allocate( BlockAlloc& block_alloc, AreaAlloc& area_alloc, size_type cap )
+    static Chunk allocate( AreaAlloc& area_alloc, size_type cap )
     {
-      const typename Layout::scheme_type scheme { cap, cap + 1u };
-      const auto element = Layout::allocate( area_alloc, scheme );
+      const typename Layout::scheme_type scheme { 1, cap, cap + 1u };
+      auto chunk = Layout::allocate( area_alloc, scheme );
+      const auto [element_offset, skipfield_offset] =
+        Layout::split( scheme,
+                       reinterpret_cast<std::uintptr_t>( details::utils::pointer_cast<void*>( chunk ) ) );
       // Since the Entry contains a Index type aligned with the Skipfield,
       // padding is always zero under any circumstances.
-      const auto skipfield_offset =
-        Layout::split( scheme,
-                       reinterpret_cast<std::uintptr_t>( details::utils::pointer_cast<void*>( element ) ) )
-          .front();
-      assert( skipfield_offset == cap * sizeof( Entry ) );
-      return details::utils::attempt(
-        [&] {
-          auto block = std::allocator_traits<BlockAlloc>::allocate( block_alloc, 1 );
-          std::allocator_traits<BlockAlloc>::construct( block_alloc, std::to_address( block ) );
+      assert( skipfield_offset == element_offset + cap * sizeof( Entry ) );
+      // We expect all fancy pointer constructions to be noexcept, so no exception protection is provided.
+      std::allocator_traits<AreaAlloc>::construct( area_alloc,
+                                                   details::utils::pointer_cast<Block*>( chunk ) );
+      const auto block = details::utils::launder_as<Block>( chunk );
+      // clang-format off
+      // The standard library is quite weak when it comes to handling type conversions involving fancy pointers.
 
-          // clang-format off
-          // The standard library is quite weak when it comes to handling type conversions involving fancy pointers.
+      // Specifically, for performance reasons, we adopted a SoA (Structure of Arrays) layout,
+      // allocating Entry and Skipfield together.
+      // This structure requires us to first allocate a full array aligned to the maximum alignment of Tp and Skipfield,
+      // then split the memory block at appropriate offsets to obtain the starting address of the target arrays.
 
-          // Specifically, for performance reasons, we adopted a SoA (Structure of Arrays) layout,
-          // allocating Entry and Skipfield together.
-          // This structure requires us to first allocate a full array aligned to the maximum alignment of Tp and Skipfield,
-          // then split the memory block at appropriate offsets to obtain the starting address of the target arrays.
+      // However, if the pointer returned by the allocator is not a plain pointer type,
+      // pointer type conversion issues arise during the memory block splitting process.
+      // In such cases, the only viable way to perform the pointer conversion is via the pointer_traits::pointer_to function,
+      // which expects a reference to Tp (Tp&) rather than a pointer to Tp (Tp*).
 
-          // However, if the pointer returned by the allocator is not a plain pointer type,
-          // pointer type conversion issues arise during the memory block splitting process.
-          // In such cases, the only viable way to perform the pointer conversion is via the pointer_traits::pointer_to function,
-          // which expects a reference to Tp (Tp&) rather than a pointer to Tp (Tp*).
+      // According to the object lifetime rules, we cannot dereference this pointer without an existing valid Tp object.
+      // However, since Entry's default constructor initializes the trivial Index object as the active member,
+      // and the union destructor does nothing, we can actually directly default-construct an Entry object,
+      // making the above type conversion operation valid; the same applies to Skipfield.
 
-          // According to the object lifetime rules, we cannot dereference this pointer without an existing valid Tp object.
-          // However, since Entry's default constructor initializes the trivial Index object as the active member,
-          // and the union destructor does nothing, we can actually directly default-construct an Entry object,
-          // making the above type conversion operation valid; the same applies to Skipfield.
+      // This approach satisfies the requirements for pointer dereferencing, and furthermore,
+      // if different allocation strategies are employed at compile time (no longer following the SoA layout),
+      // we can additionally make all container methods except get_iterator constexpr-compliant—allowing them to execute at compile time.
+      // clang-format on
+      if constexpr ( std::is_class_v<Item> )
+        // Since mainstream fancy pointer implementations allow construction from raw pointers,
+        // we can leverage this property to eliminate unnecessary construction steps in most cases.
+        std::allocator_traits<AreaAlloc>::construct(
+          area_alloc,
+          reinterpret_cast<Entry*>( reinterpret_cast<std::byte*>( block ) + element_offset ) );
+      if constexpr ( std::is_class_v<Ramp> )
+        std::allocator_traits<AreaAlloc>::construct(
+          area_alloc,
+          reinterpret_cast<Skipfield*>( reinterpret_cast<std::byte*>( block ) + skipfield_offset ) );
 
-          // This approach satisfies the requirements for pointer dereferencing, and furthermore,
-          // if different allocation strategies are employed at compile time (no longer following the SoA layout),
-          // we can additionally make all container methods except get_iterator constexpr-compliant—allowing them to execute at compile time.
-          // clang-format on
-          if constexpr ( std::is_class_v<Item> && !std::is_constructible_v<Item, Entry*> )
-            // Since mainstream fancy pointer implementations allow construction from raw pointers,
-            // we can leverage this property to eliminate unnecessary construction steps in most cases.
-            std::construct_at( details::utils::pointer_cast<Entry*>( element ) );
-          if constexpr ( std::is_class_v<Ramp> && !std::is_constructible_v<Ramp, Skipfield*> )
-            std::construct_at( reinterpret_cast<Skipfield*>(
-              details::utils::pointer_cast<std::byte*>( element ) + skipfield_offset ) );
-          block->element   = details::utils::pointer_cast<Item>( element );
-          block->skipfield = details::utils::pointer_cast<Ramp>(
-            details::utils::pointer_cast<typename std::pointer_traits<Ramp>::template rebind<std::byte>>(
-              element )
-            + skipfield_offset );
-
-          // We want to always increment element_ unconditionally when the Iterator is incremented,
-          // and then check for out-of-bounds,
-          // which saves one conditional branch compared to the normal approach.
-          // To support this operation without causing undefined behavior,
-          // we must allocate an additional dummy element at the end of the skipfield array.
-          std::construct_at( std::to_address( block->skipfield ) + cap, 0 );
-          block->capacity = static_cast<Skipfield>( cap );
-          return block;
-        },
-        [&] { Layout::deallocate( area_alloc, element, cap ); } );
+      block->element = details::utils::pointer_cast<Item>(
+        details::utils::pointer_cast<typename std::pointer_traits<Item>::template rebind<std::byte>>( chunk )
+        + element_offset );
+      block->skipfield = details::utils::pointer_cast<Ramp>(
+        details::utils::pointer_cast<typename std::pointer_traits<Ramp>::template rebind<std::byte>>( chunk )
+        + skipfield_offset );
+      // We want to always increment element_ unconditionally when the Iterator is incremented,
+      // and then check for out-of-bounds,
+      // which saves one conditional branch compared to the normal approach.
+      // To support this operation without causing undefined behavior,
+      // we must allocate an additional dummy element at the end of the skipfield array.
+      std::allocator_traits<AreaAlloc>::construct( area_alloc, std::to_address( block->skipfield ) + cap, 0 );
+      block->capacity = static_cast<Skipfield>( cap );
+      return details::utils::pointer_cast<Chunk>( std::move( block ) );
     }
-    static void deallocate( BlockAlloc& block_alloc, AreaAlloc& area_alloc, Chunk block ) noexcept
+    static void deallocate( AreaAlloc& area_alloc, Chunk block ) noexcept
     {
-      Layout::deallocate( area_alloc, block->element, { block->capacity, block->capacity + 1u } );
-      std::allocator_traits<BlockAlloc>::destroy( block_alloc, std::to_address( block ) );
-      std::allocator_traits<BlockAlloc>::deallocate( block_alloc, block, 1 );
+      std::allocator_traits<AreaAlloc>::destroy( area_alloc, details::utils::pointer_cast<Block*>( block ) );
+      Layout::deallocate( area_alloc, block, { 1, block->capacity, block->capacity + 1u } );
     }
 
     // Discard all the blocks in the idle list.
-    static constexpr size_type discard( BlockAlloc& block_alloc, AreaAlloc& area_alloc, Chunk& idle ) noexcept
+    static constexpr size_type discard( AreaAlloc& area_alloc, Chunk& idle ) noexcept
     {
       assert( idle != nullptr );
       size_type discarded_cap = 0;
       do {
         assert( idle->occupied == 0 );
         discarded_cap += idle->capacity;
-        deallocate( block_alloc, area_alloc, std::exchange( idle, idle->next ) );
+        deallocate( area_alloc, std::exchange( idle, idle->next ) );
       } while ( idle != nullptr );
       assert( idle == nullptr );
       return discarded_cap;
     }
     // Discard the blocks in the idle list that do not meet the limits restrictions.
-    static constexpr size_type discard_unfit( BlockAlloc& block_alloc,
-                                              AreaAlloc& area_alloc,
-                                              Chunk& idle,
-                                              HiveLimits limits ) noexcept
+    static constexpr size_type discard_unfit( AreaAlloc& area_alloc, Chunk& idle, HiveLimits limits ) noexcept
     {
       assert( idle != nullptr );
       size_type discarded_cap = 0;
@@ -2389,20 +2387,19 @@ namespace nest {
           const auto next = idle->next;
           unlink( idle, current );
           discarded_cap += current->capacity;
-          deallocate( block_alloc, area_alloc, std::exchange( current, next ) );
+          deallocate( area_alloc, std::exchange( current, next ) );
         } else
           current = current->next;
       }
       if ( idle->capacity < limits.min || idle->capacity > limits.max ) {
         discarded_cap += idle->capacity;
-        deallocate( block_alloc, area_alloc, detach( idle ) );
+        deallocate( area_alloc, detach( idle ) );
       }
       return discarded_cap;
     }
 
     /// @return (List, real_capacity)
-    static constexpr std::pair<Chunk, size_type> reserve_for( BlockAlloc& block_alloc,
-                                                              AreaAlloc& area_alloc,
+    static constexpr std::pair<Chunk, size_type> reserve_for( AreaAlloc& area_alloc,
                                                               size_type capacity,
                                                               HiveLimits limits )
     {
@@ -2414,13 +2411,13 @@ namespace nest {
 
       Chunk list = nullptr;
       if ( average_cap < limits.min ) {
-        attach( list, allocate( block_alloc, area_alloc, limits.min ) );
+        attach( list, allocate( area_alloc, limits.min ) );
         details::utils::attempt(
           [&] {
             for ( size_type i = 1; i < min_quantity; ++i )
-              link( list, allocate( block_alloc, area_alloc, limits.min ) );
+              link( list, allocate( area_alloc, limits.min ) );
           },
-          [&] { discard( block_alloc, area_alloc, list ); } );
+          [&] { discard( area_alloc, list ); } );
         return { list, min_quantity * limits.min };
       }
 
@@ -2430,22 +2427,22 @@ namespace nest {
       details::utils::attempt(
         [&] {
           if ( num_large > 0 ) {
-            attach( list, allocate( block_alloc, area_alloc, average_cap + 1 ) );
+            attach( list, allocate( area_alloc, average_cap + 1 ) );
             for ( size_type i = 1; i < num_large; ++i )
-              link( list, allocate( block_alloc, area_alloc, average_cap + 1 ) );
+              link( list, allocate( area_alloc, average_cap + 1 ) );
           }
           if ( num_normal > 0 ) {
             if ( list == nullptr )
-              attach( list, allocate( block_alloc, area_alloc, average_cap ) );
+              attach( list, allocate( area_alloc, average_cap ) );
             else
-              link( list, allocate( block_alloc, area_alloc, average_cap ) );
+              link( list, allocate( area_alloc, average_cap ) );
             for ( size_type i = 1; i < num_normal; ++i )
-              link( list, allocate( block_alloc, area_alloc, average_cap ) );
+              link( list, allocate( area_alloc, average_cap ) );
           }
         },
         [&] {
           if ( list != nullptr )
-            discard( block_alloc, area_alloc, list );
+            discard( area_alloc, list );
         } );
       return { list, num_normal * average_cap + num_large * ( average_cap + 1 ) };
     }
@@ -2594,14 +2591,14 @@ namespace nest {
     }
 
     // Eliminate all the elements and blocks in the list.
-    constexpr size_type eliminate( BlockAlloc& block_alloc, AreaAlloc& area_alloc, Chunk& busy ) noexcept
+    constexpr size_type eliminate( AreaAlloc& area_alloc, Chunk& busy ) noexcept
     {
       assert( busy != nullptr );
       size_type num_eliminated = 0;
       do {
         purge( iterator::start_of( busy ) );
         num_eliminated += busy->capacity;
-        deallocate( block_alloc, area_alloc, std::exchange( busy, busy->next ) );
+        deallocate( area_alloc, std::exchange( busy, busy->next ) );
       } while ( busy != nullptr );
       return num_eliminated;
     }
@@ -2799,13 +2796,12 @@ namespace nest {
     /// @brief Reconstruct all the blocks from the source.
     /// @return See `transfer_to`.
     template<bool Const>
-    constexpr std::pair<Chunk, size_type> rebuild_from( BlockAlloc& block_alloc,
-                                                        AreaAlloc& area_alloc,
+    constexpr std::pair<Chunk, size_type> rebuild_from( AreaAlloc& area_alloc,
                                                         Iterator<Const> source,
                                                         size_type total_size,
                                                         HiveLimits limits )
     {
-      auto [blanks, total_capacity] = reserve_for( block_alloc, area_alloc, total_size, limits );
+      auto [blanks, total_capacity] = reserve_for( area_alloc, total_size, limits );
       return details::utils::attempt(
         [&] {
           const auto [list, num_transferred] = migrate( blanks, source );
@@ -2814,7 +2810,7 @@ namespace nest {
         },
         [&] {
           assert( blanks != nullptr );
-          discard( block_alloc, area_alloc, blanks );
+          discard( area_alloc, blanks );
         } );
     }
 
@@ -2917,13 +2913,9 @@ namespace nest {
       details::utils::attempt(
         [&] {
           if ( !cursor.exhausted() ) {
-            BlockAlloc block_alloc { this->allocator() };
             AreaAlloc area_alloc { this->allocator() };
-            auto [list, new_capacity] = rebuild_from( block_alloc,
-                                                      area_alloc,
-                                                      cursor,
-                                                      total_size,
-                                                      HiveLimits( min_capacity_, max_capacity_ ) );
+            auto [list, new_capacity] =
+              rebuild_from( area_alloc, cursor, total_size, HiveLimits( min_capacity_, max_capacity_ ) );
             if ( list->occupied < list->capacity )
               add_hollow( hollow_, list );
             concat( head_, list );
@@ -2981,10 +2973,9 @@ namespace nest {
         if ( !consume( vacuum_ ) )
           return;
 
-      BlockAlloc block_alloc { this->allocator() };
       AreaAlloc area_alloc { this->allocator() };
       const auto [blanks, new_capacity] =
-        reserve_for( block_alloc, area_alloc, count, HiveLimits( min_capacity_, max_capacity_ ) );
+        reserve_for( area_alloc, count, HiveLimits( min_capacity_, max_capacity_ ) );
       concat( vacuum_, blanks );
       capacity_ += new_capacity;
       while ( true )
@@ -3060,11 +3051,10 @@ namespace nest {
         if ( !consume( vacuum_ ) )
           return;
 
-      BlockAlloc block_alloc { this->allocator() };
       AreaAlloc area_alloc { this->allocator() };
       do {
         const auto new_cap = next_capacity();
-        attach( vacuum_, allocate( block_alloc, area_alloc, new_cap ) );
+        attach( vacuum_, allocate( area_alloc, new_cap ) );
         capacity_ += new_cap;
       } while ( consume( vacuum_ ) );
     }
