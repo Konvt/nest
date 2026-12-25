@@ -381,14 +381,14 @@ namespace nest {
                                 return acc + padding( acc, base, alignment ) + *( size++ );
                               } ) );
 
-            return ( ( maximum + sizeof( value_type ) - 1 ) / sizeof( value_type ) ) * sizeof( value_type );
+            return ( maximum + sizeof( value_type ) - 1 ) / sizeof( value_type );
           }( std::make_index_sequence<sizeof...( Rests )>() );
         }
         template<typename Alloc>
         static constexpr auto allocate( Alloc& alloc, scheme_type scheme )
         {
           static_assert( std::is_same_v<value_type, typename std::allocator_traits<Alloc>::value_type> );
-          return std::allocator_traits<Alloc>::allocate( alloc, allocation( scheme ) / sizeof( value_type ) );
+          return std::allocator_traits<Alloc>::allocate( alloc, allocation( scheme ) );
         }
         template<typename Alloc>
         static void deallocate( Alloc& alloc, auto ptr, scheme_type scheme ) noexcept
@@ -397,7 +397,7 @@ namespace nest {
           using Resource = std::allocator_traits<Alloc>::pointer;
           std::allocator_traits<Alloc>::deallocate( alloc,
                                                     pointer_cast<Resource>( ptr ),
-                                                    allocation( scheme ) / sizeof( value_type ) );
+                                                    allocation( scheme ) );
         }
 
         /// @return std::array Return all the SoA array offsets except for First.
