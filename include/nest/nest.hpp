@@ -170,16 +170,16 @@ namespace nest {
        *   is undefined.
        */
       template<typename To, typename From>
-        requires( !std::constructible_from<To, From> )
+        requires( !std::is_convertible_v<From, To> )
       NEST_FORCEINLINE constexpr To pointer_cast( From ptr )
       { // If the From is a pointer with element_type `void`,
         // use `launder_as` or any other conversion instead of `pointer_cast`.
         static_assert( !std::is_void_v<std::remove_pointer_t<std::decay_t<From>>>,
-                       "pointer_cast cannot understand the actual target of a void pointer" );
+                       "pointer_cast cannot understand the actual target of a void*" );
         using Target = std::pointer_traits<To>::element_type;
         if ( ptr == nullptr ) [[unlikely]]
           return static_cast<To>( nullptr );
-        if constexpr ( std::is_constructible_v<From, To> )
+        if constexpr ( std::is_constructible_v<To, From> )
           return static_cast<To>( ptr );
         else if constexpr ( requires { static_cast<To>( std::to_address( ptr ) ); } )
           return static_cast<To>( std::to_address( ptr ) );
@@ -320,7 +320,8 @@ namespace nest {
         // Used to control the number of elements in an array for different types
         using scheme_type = std::array<size_type, sizeof...( Rests ) + 2>;
 
-        static constexpr size_type alignment = alignof( First );
+        static constexpr size_type alignment =
+          (std::ranges::max)( { alignof( First ), alignof( Second ), alignof( Rests )... } );
 
         struct alignas( alignment ) value_type {};
         static_assert( std::is_trivially_destructible_v<value_type> );
@@ -360,6 +361,14 @@ namespace nest {
         // Return the allocation size (in units of the number of `value_type`).
         static constexpr size_type allocation( const scheme_type& scheme ) noexcept
         {
+#if 0
+          // The algorithm performs byte calculations based on the alignment of the first element.
+          // In the vast majority of test scenarios, the number of bytes it requires is either
+          // equal to that of allocation with the maximum alignment or greater than that of allocation
+          // with the maximum alignment; only in very few cases does it
+          // require fewer bytes than allocation with the maximum alignment.
+          // Therefore, even though using the maximum alignment may place greater
+          // lookup pressure on the allocator, we still adopt allocation with the maximum alignment.
           return [&]<std::size_t... Is>( std::index_sequence<Is...> ) noexcept {
             constexpr size_type alignments[] { alignof( Second ), alignof( Rests )... };
             const size_type sizes[] { sizeof( Second ) * scheme[1], ( sizeof( Rests ) * scheme[Is + 2] )... };
@@ -383,6 +392,19 @@ namespace nest {
 
             return ( maximum + sizeof( value_type ) - 1 ) / sizeof( value_type );
           }( std::make_index_sequence<sizeof...( Rests )>() );
+#else
+          size_type current      = sizeof( First ) * scheme[0];
+          size_type scheme_index = 1;
+
+          current = ( current + alignof( Second ) - 1 ) & ~( alignof( Second ) - 1 );
+          current += sizeof( Second ) * scheme[scheme_index++];
+
+          ( ( current = ( current + alignof( Rests ) - 1 ) & ~( alignof( Rests ) - 1 ),
+              current += sizeof( Rests ) * scheme[scheme_index++] ),
+            ... );
+
+          return ( current + sizeof( value_type ) - 1 ) / sizeof( value_type );
+#endif
         }
         template<typename Alloc>
         static constexpr auto allocate( Alloc& alloc, scheme_type scheme )
@@ -421,7 +443,7 @@ namespace nest {
         static constexpr auto allocate( Alloc& alloc, size_type count )
         {
           static_assert( std::is_same_v<value_type, typename std::allocator_traits<Alloc>::value_type> );
-          return std::allocator_traits<Alloc>::allocate( alloc, allocation( count ) / sizeof( value_type ) );
+          return std::allocator_traits<Alloc>::allocate( alloc, allocation( count ) );
         }
         template<typename Alloc>
         static void deallocate( Alloc& alloc, auto ptr, size_type count ) noexcept
@@ -430,7 +452,7 @@ namespace nest {
           using Resource = std::allocator_traits<Alloc>::pointer;
           std::allocator_traits<Alloc>::deallocate( alloc,
                                                     pointer_cast<Resource>( ptr ),
-                                                    allocation( count ) / sizeof( value_type ) );
+                                                    allocation( count ) );
         }
       };
     } // namespace utils
@@ -459,10 +481,9 @@ namespace nest {
     };
 
     union Entry {
-      Index index;
+      Index index = {};
       Tp data;
 
-      // The trivial will select the first member as the "active but uninitialized" member
       constexpr Entry() = default;
 
       constexpr ~Entry()
@@ -571,7 +592,7 @@ namespace nest {
       Chunk block_    = nullptr;
 
       // Detect whether the iterator is at the end of the current block.
-      NEST_FORCEINLINE constexpr bool exhausted() const noexcept
+      NEST_FORCEINLINE bool exhausted() const noexcept
       {
         return details::utils::pointer_cast<const void*>( element_ )
             >= details::utils::pointer_cast<const void*>( block_->skipfield );
@@ -701,12 +722,8 @@ namespace nest {
 
       [[nodiscard]] friend constexpr bool operator==( const Iterator& a, const Iterator& b ) noexcept
       { return a.element_ == b.element_; }
-      [[nodiscard]] friend constexpr bool operator!=( const Iterator& a, const Iterator& b ) noexcept
-      { return !( a == b ); }
       [[nodiscard]] friend constexpr bool operator==( const Iterator& a, const Iterator<!Const>& b ) noexcept
       { return a.element_ == b.element_; }
-      [[nodiscard]] friend constexpr bool operator!=( const Iterator& a, const Iterator<!Const>& b ) noexcept
-      { return !( a == b ); }
 
       // to support conversion
       [[nodiscard]] NEST_FORCEINLINE constexpr operator Iterator<true>() const noexcept
@@ -1801,10 +1818,7 @@ namespace nest {
         }
       } else {
         const auto dispatch_to = [&]<typename Ordinal>( std::type_identity<Ordinal> ) {
-          // The alignment of Layout is equal to the alignment of `Block`,
-          // but `Block` stores necessary metadata and cannot be overwritten;
-          // therefore, only the latter element, namely the alignment of `Tp`, can be taken.
-          if constexpr ( alignof( Tp* ) <= alignof( Tp ) && alignof( Ordinal ) <= alignof( Tp ) ) {
+          if constexpr ( alignof( Tp* ) <= Layout::alignment && alignof( Ordinal ) <= Layout::alignment ) {
             auto addresses = borrow_from( vacuum_, occupied_ * sizeof( Tp* ) );
             auto mapping   = borrow_from( vacuum_, occupied_ * sizeof( Ordinal ) );
             if ( mapping != nullptr && mapping == addresses )
@@ -1817,9 +1831,11 @@ namespace nest {
             }
           }
           using BufferLayout = details::utils::SoALayout<Tp*, Ordinal>;
-          if constexpr ( BufferLayout::alignment <= alignof( Tp ) ) {
+          if constexpr ( BufferLayout::alignment <= Layout::alignment ) {
             // If we cannot find two small memory blocks but can find one sufficiently large, use it.
-            auto borrowed = borrow_from( vacuum_, BufferLayout::allocation( occupied_ ) );
+            auto borrowed =
+              borrow_from( vacuum_,
+                           BufferLayout::allocation( occupied_ ) * sizeof( BufferLayout::value_type ) );
             if ( borrowed != nullptr ) {
               indirect_sort( details::utils::pointer_cast<Tp**>( borrowed->element ),
                              details::utils::pointer_cast<Ordinal*>(
