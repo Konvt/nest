@@ -192,7 +192,7 @@ namespace nest {
           // so we have to create a fancy pointer following the standard.
           // If so, we can detect whether the `pointer_to` is trivial, then directly invoke the ctor of To.
           // Therefore, we must require that ptr must point to an address where a Target already exists.
-          return std::pointer_traits<To>::pointer_to( *launder_as<Target*>( ptr ) );
+          return std::pointer_traits<To>::pointer_to( *launder_as<Target>( ptr ) );
       }
       // If the From is To, or From can implicitly convert to To, match this overload.
       template<typename To>
@@ -709,7 +709,7 @@ namespace nest {
           details::utils::pointer_cast<Item>(
             details::utils::pointer_cast<typename std::pointer_traits<Ramp>::template rebind<std::byte>>(
               block_->skipfield )
-            - ( *prev_skipfield * sizeof( Entry ) ) );
+            - ( ( *prev_skipfield + 1 ) * sizeof( Entry ) ) );
         skipfield_ = prev_skipfield - *prev_skipfield;
         return *this;
       }
@@ -819,6 +819,7 @@ namespace nest {
             block = block->next;
             assert( block != nullptr );
           } while ( block != last.block_ );
+          first = iterator::start_of( last.block_ );
         }
 
         return std::distance( first, last ) + dist;
@@ -1091,6 +1092,7 @@ namespace nest {
 
     Hive( const Hive& other, const std::type_identity_t<Alloc>& alloc ) : Hive( alloc )
     {
+      assert( this != &other );
       if ( other.head_ != nullptr ) {
         AreaAlloc area_alloc { this->allocator() };
         auto [list, new_capacity] = rebuild_from( area_alloc,
@@ -1113,6 +1115,7 @@ namespace nest {
       noexcept( std::allocator_traits<Alloc>::is_always_equal::value )
       : Hive( alloc )
     {
+      assert( this != &rhs );
       if ( std::allocator_traits<Alloc>::is_always_equal::value || this->allocator() == rhs.allocator() )
         interchange( rhs );
       else if ( rhs.head_ != nullptr ) {
@@ -1127,7 +1130,11 @@ namespace nest {
         capacity_ = new_capacity;
       }
     }
-    Hive( Hive&& rhs ) noexcept : AllocCell( std::move( rhs ) ) { interchange( rhs ); }
+    Hive( Hive&& rhs ) noexcept : AllocCell( std::move( rhs ) )
+    {
+      assert( this != &rhs );
+      interchange( rhs );
+    }
 
     Hive( std::initializer_list<Tp> ilist, const Alloc& alloc = Alloc() )
       : Hive( ilist.begin(), ilist.end(), alloc )
@@ -1149,6 +1156,7 @@ namespace nest {
 
     Hive& operator=( const Hive& other )
     { // The standard said "All elements in *this are either copy-assigned to, or destroyed."
+      assert( this != &other );
       clear();
       this->pocca( other.allocator() );
       fill_from( other.cbegin(), other.size() );
@@ -1158,6 +1166,7 @@ namespace nest {
       noexcept( std::allocator_traits<Alloc>::is_always_equal::value
                 || std::allocator_traits<Alloc>::propagate_on_container_move_assignment::value )
     {
+      assert( this != &rhs );
       clear();
       this->pocma( std::move( rhs.allocator() ) );
       if ( std::allocator_traits<Alloc>::is_always_equal::value
@@ -1705,8 +1714,13 @@ namespace nest {
           sparse.tail = block;
       }
 
-      if ( other.hollow_ != nullptr )
-        splice_hollow( sparse, hollow_ );
+      if ( other.hollow_ != nullptr ) {
+        if ( hollow_ != nullptr ) {
+          sparse.tail->next_hollow = hollow_;
+          hollow_->prev_hollow     = sparse.tail;
+        }
+        hollow_ = sparse.head;
+      }
       concat( head_, other.head_ );
       other.head_     = nullptr;
       other.hollow_   = nullptr;
@@ -1825,12 +1839,12 @@ namespace nest {
                            BufferLayout::allocation( occupied_ ) * sizeof( BufferLayout::value_type ) );
             if ( borrowed != nullptr ) {
               indirect_sort( details::utils::pointer_cast<Tp**>( borrowed->element ),
-                             details::utils::pointer_cast<Ordinal*>(
-                               borrowed->element
+                             std::construct_at( reinterpret_cast<Ordinal*>(
+                               details::utils::pointer_cast<std::byte*>( borrowed->element )
                                + BufferLayout::split( occupied_,
                                                       reinterpret_cast<std::uintptr_t>(
                                                         details::utils::pointer_cast<void*>( borrowed ) ) )
-                                   .front() ),
+                                   .front() ) ),
                              std::move( comp ) );
               return;
             }
@@ -1842,7 +1856,7 @@ namespace nest {
               mapping = borrow_from( mapping->next, occupied_ * sizeof( Ordinal ) );
             if ( addresses != nullptr && mapping != nullptr ) {
               indirect_sort( details::utils::pointer_cast<Tp**>( addresses->element ),
-                             details::utils::pointer_cast<Ordinal*>( mapping->element ),
+                             std::construct_at( details::utils::pointer_cast<Ordinal*>( mapping->element ) ),
                              std::move( comp ) );
               return;
             }
@@ -1853,13 +1867,14 @@ namespace nest {
           details::utils::ensure(
             [&] {
               indirect_sort( details::utils::pointer_cast<Tp**>( allocated ),
-                             reinterpret_cast<Ordinal*>(
-                               details::utils::pointer_cast<std::byte*>( allocated )
-                               + BufferLayout::split( occupied_,
-                                                      reinterpret_cast<std::uintptr_t>(
-                                                        details::utils::pointer_cast<void*>( allocated ) ) )
-                                   .front() ),
-                             std::move( comp ) );
+                             std::construct_at(
+                               reinterpret_cast<Ordinal*>(
+                                 details::utils::pointer_cast<std::byte*>( allocated )
+                                 + BufferLayout::split( occupied_,
+                                                        reinterpret_cast<std::uintptr_t>(
+                                                          details::utils::pointer_cast<void*>( allocated ) ) )
+                                     .front() ),
+                               std::move( comp ) ) );
             },
             [&] { BufferLayout::deallocate( buffer_alloc, allocated, occupied_ ); } );
         };
@@ -2144,17 +2159,6 @@ namespace nest {
         block->next_hollow->prev_hollow = block->prev_hollow;
       block->prev_hollow = block->next_hollow = nullptr;
     }
-    // Splice two hollow chain.
-    NEST_FORCEINLINE static constexpr void splice_hollow( BiList hollow, Chunk& other ) noexcept
-    {
-      assert( hollow.head != nullptr );
-      assert( hollow.tail != nullptr );
-      if ( other != nullptr ) {
-        hollow.tail->next_hollow = other;
-        other->prev_hollow       = hollow.tail;
-      } else
-        other = hollow.head;
-    }
 
     /// @brief Find a block meet the specified `expected` number of bytes.
     /// @param expected The expected size, in bytes.
@@ -2163,7 +2167,7 @@ namespace nest {
       for ( ; list != nullptr; list = list->next ) {
         // Since the padding between element and skipfield is always 0,
         // the length of the usable bytes can be calculated directly in this way.
-        if ( sizeof( Tp ) * list->capacity + sizeof( Skipfield ) * list->capacity >= expected )
+        if ( ( sizeof( Entry ) + sizeof( Skipfield ) ) * list->capacity >= expected )
           // we don't borrow the last dummy skipfield
           return list;
       }
