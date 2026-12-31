@@ -1818,21 +1818,8 @@ namespace nest {
         }
       } else {
         const auto dispatch_to = [&]<typename Ordinal>( std::type_identity<Ordinal> ) {
-          if constexpr ( alignof( Tp* ) <= Layout::alignment && alignof( Ordinal ) <= Layout::alignment ) {
-            auto addresses = borrow_from( vacuum_, occupied_ * sizeof( Tp* ) );
-            auto mapping   = borrow_from( vacuum_, occupied_ * sizeof( Ordinal ) );
-            if ( mapping != nullptr && mapping == addresses )
-              mapping = borrow_from( mapping->next, occupied_ * sizeof( Ordinal ) );
-            if ( addresses != nullptr && mapping != nullptr ) {
-              indirect_sort( details::utils::pointer_cast<Tp**>( addresses->element ),
-                             details::utils::pointer_cast<Ordinal*>( mapping->element ),
-                             std::move( comp ) );
-              return;
-            }
-          }
           using BufferLayout = details::utils::SoALayout<Tp*, Ordinal>;
           if constexpr ( BufferLayout::alignment <= Layout::alignment ) {
-            // If we cannot find two small memory blocks but can find one sufficiently large, use it.
             auto borrowed =
               borrow_from( vacuum_,
                            BufferLayout::allocation( occupied_ ) * sizeof( BufferLayout::value_type ) );
@@ -1844,6 +1831,18 @@ namespace nest {
                                                       reinterpret_cast<std::uintptr_t>(
                                                         details::utils::pointer_cast<void*>( borrowed ) ) )
                                    .front() ),
+                             std::move( comp ) );
+              return;
+            }
+          }
+          if constexpr ( alignof( Tp* ) <= Layout::alignment && alignof( Ordinal ) <= Layout::alignment ) {
+            auto addresses = borrow_from( vacuum_, occupied_ * sizeof( Tp* ) );
+            auto mapping   = borrow_from( vacuum_, occupied_ * sizeof( Ordinal ) );
+            if ( mapping != nullptr && mapping == addresses )
+              mapping = borrow_from( mapping->next, occupied_ * sizeof( Ordinal ) );
+            if ( addresses != nullptr && mapping != nullptr ) {
+              indirect_sort( details::utils::pointer_cast<Tp**>( addresses->element ),
+                             details::utils::pointer_cast<Ordinal*>( mapping->element ),
                              std::move( comp ) );
               return;
             }
