@@ -473,7 +473,7 @@ namespace nest {
     using AllocCell = details::utils::AllocatorCell<Alloc>;
     using Skipfield =
       // The out-of-bounds check in Iterator will rely on the selection criteria of Skipfield.
-      std::conditional_t<( sizeof( Tp ) > 8 || alignof( Tp ) > 8 ), std::uint16_t, std::uint8_t>;
+      std::conditional_t<( sizeof( Tp ) > 8 || alignof( Tp ) > 8 ), std::uint_least16_t, std::uint_least8_t>;
 
     struct Index {
       static constexpr Skipfield npos = ( std::numeric_limits<Skipfield>::max )();
@@ -1846,12 +1846,12 @@ namespace nest {
             if ( borrowed != nullptr ) {
               indirect_sort(
                 details::utils::pointer_cast<Tp**>( borrowed->element ),
-                std::construct_at( reinterpret_cast<Ordinal*>(
+                reinterpret_cast<Ordinal*>(
                   details::utils::pointer_cast<std::byte*>( borrowed->element )
                   + BufferLayout::split( occupied_,
                                          reinterpret_cast<std::uintptr_t>(
                                            details::utils::pointer_cast<void*>( borrowed->element ) ) )
-                      .front() ) ),
+                      .front() ),
                 std::move( comp ) );
               return;
             }
@@ -1863,7 +1863,7 @@ namespace nest {
               mapping = borrow_from( mapping->next, occupied_ * sizeof( Ordinal ) );
             if ( addresses != nullptr && mapping != nullptr ) {
               indirect_sort( details::utils::pointer_cast<Tp**>( addresses->element ),
-                             std::construct_at( details::utils::pointer_cast<Ordinal*>( mapping->element ) ),
+                             details::utils::pointer_cast<Ordinal*>( mapping->element ),
                              std::move( comp ) );
               return;
             }
@@ -1874,12 +1874,12 @@ namespace nest {
           details::utils::ensure(
             [&] {
               indirect_sort( details::utils::pointer_cast<Tp**>( allocated ),
-                             std::construct_at( reinterpret_cast<Ordinal*>(
+                             reinterpret_cast<Ordinal*>(
                                details::utils::pointer_cast<std::byte*>( allocated )
                                + BufferLayout::split( occupied_,
                                                       reinterpret_cast<std::uintptr_t>(
                                                         details::utils::pointer_cast<void*>( allocated ) ) )
-                                   .front() ) ),
+                                   .front() ),
                              std::move( comp ) );
             },
             [&] { BufferLayout::deallocate( buffer_alloc, allocated, occupied_ ); } );
