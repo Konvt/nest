@@ -1341,7 +1341,7 @@ namespace nest {
       requires std::convertible_to<std::ranges::range_reference_t<R>, Tp>
     NEST_FORCEINLINE void insert_range( R&& rg )
     {
-      if constexpr ( std::ranges::sized_range<std::decay_t<R>> )
+      if constexpr ( std::ranges::sized_range<std::remove_reference_t<R>> )
         introduce( std::ranges::begin( rg ), std::ranges::size( rg ) );
       else // To prevent the difference between the sentinel type and the iterator type.
         introduce( std::ranges::begin( rg ), std::ranges::end( rg ) );
