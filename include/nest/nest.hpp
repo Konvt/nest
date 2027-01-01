@@ -144,8 +144,10 @@ namespace nest {
                        || std::is_same_v<std::remove_cv_t<To>, std::byte>
                        || std::is_same_v<std::remove_cv_t<To>, std::remove_cv_t<Source>> || requires {
                             requires std::integral<Source> && std::integral<To>
-                                       && !( std::same_as<To, bool> || std::same_as<Source, bool> );
-                            requires std::same_as<std::make_unsigned_t<To>, std::make_unsigned_t<Source>>;
+                                       && !( std::same_as<std::remove_cv_t<To>, bool>
+                                             || std::same_as<std::remove_cv_t<Source>, bool> );
+                            requires std::same_as<std::make_unsigned_t<std::remove_cv_t<To>>,
+                                                  std::make_unsigned_t<std::remove_cv_t<Source>>>;
                           } )
           return reinterpret_cast<To*>( std::to_address( ptr ) );
         else
@@ -696,11 +698,15 @@ namespace nest {
       constexpr Iterator& operator--() noexcept
       {
         assert( block_ != nullptr );
-        if ( --skipfield_ >= block_->skipfield ) {
-          element_ -= *skipfield_ + 1;
-          skipfield_ -= *skipfield_;
-          if ( skipfield_ >= block_->skipfield )
+        const auto dist = static_cast<size_type>( skipfield_ - block_->skipfield );
+        if ( dist != 0 ) [[likely]] {
+          const auto jump = static_cast<size_type>( *( skipfield_ - 1 ) );
+          if ( jump < dist ) [[likely]] {
+            const auto step = static_cast<std::ptrdiff_t>( jump ) + 1;
+            element_ -= step;
+            skipfield_ -= step;
             return *this;
+          }
         }
 
         block_                    = block_->prev;
@@ -1838,14 +1844,15 @@ namespace nest {
               borrow_from( vacuum_,
                            BufferLayout::allocation( occupied_ ) * sizeof( BufferLayout::value_type ) );
             if ( borrowed != nullptr ) {
-              indirect_sort( details::utils::pointer_cast<Tp**>( borrowed->element ),
-                             std::construct_at( reinterpret_cast<Ordinal*>(
-                               details::utils::pointer_cast<std::byte*>( borrowed->element )
-                               + BufferLayout::split( occupied_,
-                                                      reinterpret_cast<std::uintptr_t>(
-                                                        details::utils::pointer_cast<void*>( borrowed ) ) )
-                                   .front() ) ),
-                             std::move( comp ) );
+              indirect_sort(
+                details::utils::pointer_cast<Tp**>( borrowed->element ),
+                std::construct_at( reinterpret_cast<Ordinal*>(
+                  details::utils::pointer_cast<std::byte*>( borrowed->element )
+                  + BufferLayout::split( occupied_,
+                                         reinterpret_cast<std::uintptr_t>(
+                                           details::utils::pointer_cast<void*>( borrowed->element ) ) )
+                      .front() ) ),
+                std::move( comp ) );
               return;
             }
           }
