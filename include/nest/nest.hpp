@@ -1833,7 +1833,7 @@ namespace nest {
       } else {
         const auto dispatch_to = [&]<typename Ordinal>( std::type_identity<Ordinal> ) {
           using BufferLayout = details::utils::SoALayout<Tp*, Ordinal>;
-          if constexpr ( BufferLayout::alignment <= Layout::alignment ) {
+          if constexpr ( BufferLayout::alignment <= alignof( Entry ) ) {
             auto borrowed =
               borrow_from( vacuum_,
                            BufferLayout::allocation( occupied_ ) * sizeof( BufferLayout::value_type ) );
@@ -1849,7 +1849,7 @@ namespace nest {
               return;
             }
           }
-          if constexpr ( alignof( Tp* ) <= Layout::alignment && alignof( Ordinal ) <= Layout::alignment ) {
+          if constexpr ( alignof( Tp* ) <= alignof( Entry ) && alignof( Ordinal ) <= alignof( Entry ) ) {
             auto addresses = borrow_from( vacuum_, occupied_ * sizeof( Tp* ) );
             auto mapping   = borrow_from( vacuum_, occupied_ * sizeof( Ordinal ) );
             if ( mapping != nullptr && mapping == addresses )
@@ -1867,14 +1867,13 @@ namespace nest {
           details::utils::ensure(
             [&] {
               indirect_sort( details::utils::pointer_cast<Tp**>( allocated ),
-                             std::construct_at(
-                               reinterpret_cast<Ordinal*>(
-                                 details::utils::pointer_cast<std::byte*>( allocated )
-                                 + BufferLayout::split( occupied_,
-                                                        reinterpret_cast<std::uintptr_t>(
-                                                          details::utils::pointer_cast<void*>( allocated ) ) )
-                                     .front() ),
-                               std::move( comp ) ) );
+                             std::construct_at( reinterpret_cast<Ordinal*>(
+                               details::utils::pointer_cast<std::byte*>( allocated )
+                               + BufferLayout::split( occupied_,
+                                                      reinterpret_cast<std::uintptr_t>(
+                                                        details::utils::pointer_cast<void*>( allocated ) ) )
+                                   .front() ) ),
+                             std::move( comp ) );
             },
             [&] { BufferLayout::deallocate( buffer_alloc, allocated, occupied_ ); } );
         };
