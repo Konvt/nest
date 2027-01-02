@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -18,6 +19,8 @@
 #include <numeric>
 #include <ranges>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -28,7 +31,7 @@
 #ifdef NEST_DEBUG
 # include <format>
 # if defined( _MSC_VER )
-#  define NEST_FORCEINLINE [[msvc::noinline]]
+#  define NEST_FORCEINLINE [[msvc::noinline]] inline
 # elif defined( __clang__ )
 #  define NEST_FORCEINLINE [[clang::noinline]] inline
 # elif defined( __GNUC__ )
@@ -728,8 +731,6 @@ namespace nest {
 
       [[nodiscard]] friend constexpr bool operator==( const Iterator& a, const Iterator& b ) noexcept
       { return a.element_ == b.element_; }
-      [[nodiscard]] friend constexpr bool operator==( const Iterator& a, const Iterator<!Const>& b ) noexcept
-      { return a.element_ == b.element_; }
 
       // to support conversion
       [[nodiscard]] NEST_FORCEINLINE constexpr operator Iterator<true>() const noexcept
@@ -761,20 +762,22 @@ namespace nest {
             while ( ( --iter ).block_ == block );
 
             while ( true ) {
-              dist -= block->occupied;
               block = block->prev;
               // detect the tail node of the linked list
               assert( block->next != nullptr );
-              if ( block->occupied > dist ) {
-                iter = start_of( block );
+              if ( block->occupied >= dist ) {
+                assert( block->occupied > dist || block->prev->next != nullptr );
+                iter = sentinel_of( block );
+                --iter;
                 break;
-              }
+              } else
+                dist -= block->occupied;
             }
           }
           return std::prev( iter, dist );
         } else {
           using std::next;
-          return next( iter, dist );
+          return next( iter, -dist );
         }
       }
       friend constexpr void advance( Iterator& iter, auto dist ) noexcept
@@ -791,12 +794,14 @@ namespace nest {
 
             auto block = iter.block_;
             while ( true ) {
-              step -= block->occupied;
               block = block->next;
               assert( block != nullptr );
-              if ( block->occupied > step ) {
+              if ( block->occupied >= step ) {
                 iter = start_of( block );
                 break;
+              } else {
+                assert( block->next != nullptr );
+                step -= block->occupied;
               }
             }
           }
@@ -825,7 +830,7 @@ namespace nest {
             block = block->next;
             assert( block != nullptr );
           } while ( block != last.block_ );
-          first = iterator::start_of( last.block_ );
+          first = start_of( last.block_ );
         }
 
         return std::distance( first, last ) + dist;
@@ -860,10 +865,15 @@ namespace nest {
         noexcept( std::is_nothrow_constructible_v<Tp, Args...> )
       {
         static_assert( std::is_constructible_v<Tp, Args...> );
-        std::allocator_traits<Alloc>::construct( alloc,
-                                                 std::to_address( element_ ),
-                                                 std::in_place,
-                                                 std::forward<Args>( args )... );
+        if ( std::is_constant_evaluated() )
+          std::allocator_traits<Alloc>::construct( alloc,
+                                                   std::to_address( element_ ),
+                                                   std::in_place,
+                                                   std::forward<Args>( args )... );
+        else
+          std::allocator_traits<Alloc>::construct( alloc,
+                                                   details::utils::pointer_cast<Tp*>( element_ ),
+                                                   std::forward<Args>( args )... );
         std::construct_at( std::to_address( skipfield_ ), 0 );
       }
 
@@ -1015,16 +1025,21 @@ namespace nest {
               if constexpr ( details::traits::AllocatorTriviallyConstructible<Alloc, Tp>
                              && (details::traits::AllocatorTriviallyDestructible<Alloc, Tp>
                                  || std::is_nothrow_default_constructible_v<Tp>))
-                std::uninitialized_fill_n( std::to_address( blanks->element ),
-                                           num_constructed,
-                                           std::in_place );
+                std::ranges::uninitialized_fill_n( std::to_address( blanks->element ),
+                                                   num_constructed,
+                                                   std::in_place );
               else {
-                auto target = std::to_address( blanks->element );
+                auto target = blanks->element;
                 details::utils::attempt(
                   [&] {
                     Skipfield total_constructed = 0;
                     do {
-                      std::allocator_traits<Alloc>::construct( this->allocator(), target, std::in_place );
+                      if ( std::is_constant_evaluated() )
+                        std::allocator_traits<Alloc>::construct( this->allocator(), target, std::in_place );
+                      else
+                        std::allocator_traits<Alloc>::construct(
+                          this->allocator(),
+                          details::utils::pointer_cast<Tp*>( target ) );
                       ++target;
                       ++total_constructed;
                     } while ( total_constructed < num_constructed );
@@ -1051,7 +1066,8 @@ namespace nest {
           [&] {
             if ( blanks != nullptr )
               discard( area_alloc, blanks );
-            eliminate( area_alloc, head_ );
+            if ( head_ != nullptr )
+              eliminate( area_alloc, head_ );
             occupied_ = 0;
             capacity_ = 0;
           } );
@@ -1098,7 +1114,8 @@ namespace nest {
 
     Hive( const Hive& other, const std::type_identity_t<Alloc>& alloc ) : Hive( alloc )
     {
-      assert( this != &other );
+      min_capacity_ = other.min_capacity_;
+      max_capacity_ = other.max_capacity_;
       if ( other.head_ != nullptr ) {
         AreaAlloc area_alloc { this->allocator() };
         auto [list, new_capacity] = rebuild_from( area_alloc,
@@ -1121,26 +1138,25 @@ namespace nest {
       noexcept( std::allocator_traits<Alloc>::is_always_equal::value )
       : Hive( alloc )
     {
-      assert( this != &rhs );
       if ( std::allocator_traits<Alloc>::is_always_equal::value || this->allocator() == rhs.allocator() )
         interchange( rhs );
-      else if ( rhs.head_ != nullptr ) {
-        assert( rhs.size() > 0 );
-        AreaAlloc area_alloc { this->allocator() };
-        auto [list, new_capacity] =
-          rebuild_from( area_alloc, rhs.begin(), rhs.size(), HiveLimits( min_capacity_, max_capacity_ ) );
-        if ( list->occupied < list->capacity )
-          add_hollow( hollow_, list );
-        head_     = list;
-        occupied_ = rhs.size();
-        capacity_ = new_capacity;
+      else {
+        min_capacity_ = rhs.min_capacity_;
+        max_capacity_ = rhs.max_capacity_;
+        if ( rhs.head_ != nullptr ) {
+          assert( rhs.size() > 0 );
+          AreaAlloc area_alloc { this->allocator() };
+          auto [list, new_capacity] =
+            rebuild_from( area_alloc, rhs.begin(), rhs.size(), HiveLimits( min_capacity_, max_capacity_ ) );
+          if ( list->occupied < list->capacity )
+            add_hollow( hollow_, list );
+          head_     = list;
+          occupied_ = rhs.size();
+          capacity_ = new_capacity;
+        }
       }
     }
-    Hive( Hive&& rhs ) noexcept : AllocCell( std::move( rhs ) )
-    {
-      assert( this != &rhs );
-      interchange( rhs );
-    }
+    Hive( Hive&& rhs ) noexcept : AllocCell( std::move( rhs ) ) { interchange( rhs ); }
 
     Hive( std::initializer_list<Tp> ilist, const Alloc& alloc = Alloc() )
       : Hive( ilist.begin(), ilist.end(), alloc )
@@ -1161,9 +1177,20 @@ namespace nest {
     }
 
     Hive& operator=( const Hive& other )
-    { // The standard said "All elements in *this are either copy-assigned to, or destroyed."
-      assert( this != &other );
+    { // To satisfy the requirement in Cpp17CopyAssignable that `t = v` does not change `v`,
+      // we need to handle self-assignment.
+      if ( this == &other ) [[unlikely]]
+        return *this;
+      // The standard said "All elements in *this are either copy-assigned to, or destroyed."
+      // And current-limits is unchanged.
       clear();
+      if constexpr ( std::allocator_traits<Alloc>::propagate_on_container_copy_assignment::value
+                     && !std::allocator_traits<Alloc>::is_always_equal::value ) {
+        if ( vacuum_ != nullptr && this->allocator() != other.allocator() ) {
+          AreaAlloc area_alloc { this->allocator() };
+          capacity_ -= discard( area_alloc, vacuum_ );
+        }
+      }
       this->pocca( other.allocator() );
       fill_from( other.cbegin(), other.size() );
       return *this;
@@ -1172,12 +1199,20 @@ namespace nest {
       noexcept( std::allocator_traits<Alloc>::is_always_equal::value
                 || std::allocator_traits<Alloc>::propagate_on_container_move_assignment::value )
     {
-      assert( this != &rhs );
+      if ( this == &rhs ) [[unlikely]]
+        return *this;
       clear();
-      this->pocma( std::move( rhs.allocator() ) );
-      if ( std::allocator_traits<Alloc>::is_always_equal::value
-           || std::allocator_traits<Alloc>::propagate_on_container_move_assignment::value
-           || this->allocator() == rhs.allocator() )
+      if constexpr ( std::allocator_traits<Alloc>::is_always_equal::value
+                     || std::allocator_traits<Alloc>::propagate_on_container_move_assignment::value ) {
+        if constexpr ( !std::allocator_traits<Alloc>::is_always_equal::value ) {
+          if ( vacuum_ != nullptr && this->allocator() != rhs.allocator() ) {
+            AreaAlloc area_alloc { this->allocator() };
+            capacity_ -= discard( area_alloc, vacuum_ );
+          }
+        }
+        this->pocma( std::move( rhs.allocator() ) );
+        interchange( rhs );
+      } else if ( this->allocator() == rhs.allocator() )
         interchange( rhs );
       else {
         fill_from( rhs.begin(), rhs.size() );
@@ -1549,12 +1584,13 @@ namespace nest {
         const auto blank = allocate( area_alloc, (std::max)( target->occupied, min_capacity_ ) );
         auto hole        = Filler::from( blank );
         details::utils::attempt( [&] { transfer( hole, iterator::start_of( target ) ); },
-                                 [&] { deallocate( area_alloc, blank ); } );
-        if ( blank->occupied < blank->capacity ) {
-          build_hole( blank, hole.offset(), hole.rest() );
-          hollow_ = blank;
-        } else
-          hollow_ = nullptr;
+                                 [&] {
+                                   if ( blank->occupied > 0 )
+                                     purge( std::to_address( blank->element ),
+                                            std::to_address( blank->element ) + blank->occupied );
+                                   deallocate( area_alloc, blank );
+                                 } );
+        hollow_ = ( blank->occupied < blank->capacity ) ? blank : nullptr;
         capacity_ -= target->capacity;
         capacity_ += blank->capacity;
         if ( target != head_ ) {
@@ -1704,14 +1740,15 @@ namespace nest {
 
     void splice( Hive& other )
     {
-      assert( this != &other );
-      assert( this->allocator() == other.allocator() );
+      if ( this == &other ) [[unlikely]] {
+        assert( false ); // erronous behavior
+        std::terminate();
+      }
+      assert( this->allocator() == other.allocator() ); // UB
 
       if ( other.size() == 0 )
         return;
-      throw_if_violate( other.min_capacity_, other.max_capacity_ );
       size_type transferred_cap = 0;
-
       BiList sparse { other.hollow_, other.hollow_ };
       for ( auto block = other.head_; block != nullptr; block = block->next ) {
         throw_if_violate( block->capacity, block->capacity );
@@ -1728,6 +1765,7 @@ namespace nest {
         hollow_ = sparse.head;
       }
       concat( head_, other.head_ );
+      occupied_ += other.occupied_;
       other.head_     = nullptr;
       other.hollow_   = nullptr;
       other.occupied_ = 0;
@@ -1763,47 +1801,43 @@ namespace nest {
           }
 
           const auto no_more_block = !within_block && !cursor.next();
-          const auto full          = first.block_->occupied == first.block_->capacity;
           if ( last.block_ == first.block_ ) {
-            // remove suffix
-            const auto iter  = std::next( first );
-            Skipfield length = 0;
-            if ( repetitive && !within_block ) {
-              // remove [first + 1, last + 1)
+            const auto full = first.block_->occupied == first.block_->capacity;
+            const auto iter = std::next( first );
+            if ( repetitive ) {
+              assert( !within_block );
+              // remove [first + 1, block_end)
               wipe( iter );
-              length = static_cast<Skipfield>( iter.block_->capacity - iter.offset() );
-            } else if ( repetitive ) {
-              wipe( iter, std::next( last ) );
-              length = last.offset() - iter.offset() + 1;
+              add_suffix_hole( iter.block_,
+                               iter.offset(),
+                               static_cast<Skipfield>( iter.block_->capacity - iter.offset() ) );
             } else {
               // remove [first + 1, last)
               wipe( iter, last );
-              length = last.offset() - iter.offset();
-              first  = last;
+              add_suffix_hole( iter.block_, iter.offset(), last.offset() - iter.offset() );
+              first = last;
             }
-            // The `first` is valid, therefore,
-            // there will definitely be no forward merger opportunity for the new hole.
-            add_prefix_hole( iter.block_, iter.offset(), length );
             if ( full )
               add_hollow( hollow_, first.block_ );
-            assert( last.block_->occupied > 0 );
+            assert( first.block_->occupied > 0 );
           } else if ( repetitive && !within_block ) {
-            // remove the whole block pointed to by `last`.
+            // remove the whole last.block_
+            const auto last_full = last.block_->occupied == last.block_->capacity;
             remove( last.block_ );
             assert( last.block_->occupied == 0 );
-            // The last.block_ is impossible to be the head_ because of `first`.
             assert( last.block_ != head_ );
-            if ( !full )
+            if ( !last_full )
               remove_hollow( hollow_, last.block_ );
             unlink( head_, last.block_ );
             attach( vacuum_, last.block_ );
           } else {
-            // remove prefix
+            // remove the prefix of last.block_
             assert( repetitive == false );
+            const auto last_full = last.block_->occupied == last.block_->capacity;
             remove( const_iterator::start_of( last.block_ ), last );
             assert( last.block_->occupied > 0 );
-            if ( full )
-              add_hollow( hollow_, first.block_ );
+            if ( last_full )
+              add_hollow( hollow_, last.block_ );
             first = last;
           }
           occupied_ -= currently_repeated;
@@ -1885,7 +1919,7 @@ namespace nest {
             [&] { BufferLayout::deallocate( buffer_alloc, allocated, occupied_ ); } );
         };
 
-        const unsigned bits = std::bit_width( occupied_ );
+        const unsigned bits = std::bit_width( occupied_ - 1 );
         if ( bits <= 8 )
           return dispatch_to( std::type_identity<std::uint8_t>() );
         else if ( bits <= 16 )
@@ -2020,8 +2054,9 @@ namespace nest {
     template<typename... Args>
     static constexpr auto _trivially_constructible_v =
       details::traits::AllocatorTriviallyConstructible<Alloc, Tp, Args...>
-      && ( details::traits::AllocatorTriviallyDestructible<Alloc, Tp> || std::is_trivially_copyable_v<Tp>
-           || std::is_nothrow_constructible_v<Tp, Args...> );
+      && ( (details::traits::AllocatorTriviallyDestructible<Alloc, Tp>
+            && std::is_trivially_destructible_v<Tp>)
+           || std::is_trivially_copyable_v<Tp> || std::is_nothrow_constructible_v<Tp, Args...> );
     static constexpr auto _trivially_destructible =
       details::traits::AllocatorTriviallyDestructible<Alloc, Tp> && std::is_trivially_destructible_v<Tp>;
 
@@ -2251,7 +2286,7 @@ namespace nest {
             block->first_hole = pos + length - 1;
           }
           if ( index.next != Index::npos )
-            ( block->element + index.next )->index.prev = pos;
+            ( block->element + index.next )->index.prev = pos + length - 1;
         } else if ( *next_neighbor > 0 )
           // merge right
           *( block->skipfield + pos ) = *( next_neighbor + *next_neighbor - 1 ) = *next_neighbor + length;
@@ -2287,7 +2322,7 @@ namespace nest {
             block->first_hole = pos + length - 1;
           }
           if ( index.next != Index::npos )
-            ( block->element + index.next )->index.prev = pos;
+            ( block->element + index.next )->index.prev = pos + length - 1;
         } else {
           // create a new hole
           *( block->skipfield + pos ) = *( block->skipfield + pos + length - 1 ) = length;
@@ -2384,8 +2419,9 @@ namespace nest {
     }
     static void deallocate( AreaAlloc& area_alloc, Chunk block ) noexcept
     {
+      const auto capacity = block->capacity;
       std::allocator_traits<AreaAlloc>::destroy( area_alloc, details::utils::pointer_cast<Block*>( block ) );
-      Layout::deallocate( area_alloc, block, { 1, block->capacity, block->capacity + 1u } );
+      Layout::deallocate( area_alloc, block, { 1, capacity, capacity + 1u } );
     }
 
     // Discard all the blocks in the idle list.
@@ -2409,7 +2445,7 @@ namespace nest {
 
       for ( auto current = idle->next; current != nullptr; ) {
         if ( current->capacity < limits.min || current->capacity > limits.max ) {
-          const auto next = idle->next;
+          const auto next = current->next;
           unlink( idle, current );
           discarded_cap += current->capacity;
           deallocate( area_alloc, std::exchange( current, next ) );
@@ -2429,7 +2465,7 @@ namespace nest {
                                                               HiveLimits limits )
     {
       assert( capacity > 0 );
-      const auto min_quantity = ( capacity + limits.max - 1 ) / limits.max;
+      const auto min_quantity = 1 + ( capacity - 1 ) / limits.max;
       assert( min_quantity > 0 );
       const auto average_cap = capacity / min_quantity;
       assert( average_cap <= limits.max );
@@ -2472,6 +2508,25 @@ namespace nest {
       return { list, num_normal * average_cap + num_large * ( average_cap + 1 ) };
     }
 
+    template<typename... Args>
+    NEST_FORCEINLINE constexpr void construct( Entry* location, Args&&... args )
+      noexcept( std::is_nothrow_constructible_v<Tp, Args...> )
+    {
+      if ( std::is_constant_evaluated() )
+        std::allocator_traits<Alloc>::construct( this->allocator(),
+                                                 location,
+                                                 std::in_place,
+                                                 std::forward<Args>( args )... );
+      else
+        std::allocator_traits<Alloc>::construct( this->allocator(),
+                                                 details::utils::pointer_cast<Tp*>( location ),
+                                                 std::forward<Args>( args )... );
+    }
+    template<typename... Args>
+    NEST_FORCEINLINE constexpr void construct( Tp* location, Args&&... args )
+      noexcept( std::is_nothrow_constructible_v<Tp, Args...> )
+    { std::allocator_traits<Alloc>::construct( this->allocator(), location, std::forward<Args>( args )... ); }
+
     NEST_FORCEINLINE constexpr void destroy( Tp* element ) noexcept
     {
       if constexpr ( !_trivially_destructible )
@@ -2503,9 +2558,7 @@ namespace nest {
       assert( iter != iterator() );
       assert( iter.exhausted() == false );
       assert( iter.block_->occupied <= iter.block_->capacity );
-      if ( iter.element_ == iter.block_->element
-           && ( iter.block_->occupied == iter.block_->capacity
-                || iter.block_->first_hole == iter.block_->occupied ) ) {
+      if ( iter.element_ == iter.block_->element && iter.block_->occupied == iter.block_->capacity ) {
         purge( std::to_address( iter.block_->element ),
                std::to_address( iter.block_->element ) + iter.block_->occupied );
         return iter.block_->occupied;
@@ -2640,16 +2693,15 @@ namespace nest {
       assert( limits > 0 );
       details::utils::attempt(
         [&] {
-          if constexpr ( sizeof( U ) == sizeof( Entry ) // Entry is an union
+          if constexpr ( std::is_same_v<U, Entry>
                          && details::traits::AllocatorTriviallyConstructible<Alloc, Tp, Category>
                          && std::is_trivially_copyable_v<Tp> ) {
             // If there are optimization opportunities, then adopt block-based iteration.
             do {
-              if ( const auto visible_len = (std::min<size_type>)( limits, src.rest() );
+              if ( const auto visible_len = (std::min)( limits, src.rest() );
                    !std::is_constant_evaluated()
                    && ( ( src.element_ == src.block_->element
-                          && ( src.block_->occupied == src.block_->capacity
-                               || src.block_->first_hole == src.block_->occupied ) )
+                          && src.block_->occupied == src.block_->capacity )
                         || details::utils::all_zero(
                           std::span( std::to_address( src.skipfield_ ),
                                      std::to_address( src.skipfield_ ) + visible_len ) ) ) ) {
@@ -2662,20 +2714,18 @@ namespace nest {
                              details::utils::pointer_cast<const void*>( src.element_ ),
                              num_copied * sizeof( Entry ) );
                 dst += num_copied;
-                limits -= visible_len;
-                if ( !src.advance( visible_len ) )
+                limits -= num_copied;
+                if ( !src.advance( num_copied ) )
                   // we get the sentinel of the current block.
                   break;
               } else
                 do {
                   if constexpr ( Const )
-                    std::allocator_traits<Alloc>::construct( this->allocator(), dst, *src );
+                    construct( dst, *src );
                   else if constexpr ( !std::is_copy_constructible_v<Tp> )
-                    std::allocator_traits<Alloc>::construct( this->allocator(), dst, std::move( *src ) );
+                    construct( dst, std::move( *src ) );
                   else
-                    std::allocator_traits<Alloc>::construct( this->allocator(),
-                                                             dst,
-                                                             std::move_if_noexcept( *src ) );
+                    construct( dst, std::move_if_noexcept( *src ) );
                   ++dst;
                   --limits;
                   if ( !src.advance() )
@@ -2690,13 +2740,11 @@ namespace nest {
             // clang-format on
             do {
               if constexpr ( Const )
-                std::allocator_traits<Alloc>::construct( this->allocator(), dst, *src );
+                construct( dst, *src );
               else if constexpr ( !std::is_copy_constructible_v<Tp> )
-                std::allocator_traits<Alloc>::construct( this->allocator(), dst, std::move( *src ) );
+                construct( dst, std::move( *src ) );
               else
-                std::allocator_traits<Alloc>::construct( this->allocator(),
-                                                         dst,
-                                                         std::move_if_noexcept( *src ) );
+                construct( dst, std::move_if_noexcept( *src ) );
               ++dst;
               if ( !src.advance() )
                 break;
@@ -2840,17 +2888,21 @@ namespace nest {
     }
 
     template<std::input_iterator Iter>
-    void fill_with( Entry* dest, Iter& src, Skipfield count )
+    constexpr void fill_with( Entry* dest, Iter& src, Skipfield count )
     {
-      if constexpr ( _trivially_constructible_v<std::iter_reference_t<Iter>> ) {
-        std::uninitialized_copy_n( src, count, dest );
-        std::advance( src, count );
-      } else {
+      if ( _trivially_constructible_v<std::iter_reference_t<Iter>> && !std::is_constant_evaluated() )
+        src = std::ranges::uninitialized_copy_n( src, count, dest, std::unreachable_sentinel ).in;
+      else {
         Skipfield num_constructed = 0;
         details::utils::attempt(
           [&] {
             do {
-              std::allocator_traits<Alloc>::construct( this->allocator(), dest, *src );
+              if ( std::is_constant_evaluated() )
+                std::allocator_traits<Alloc>::construct( this->allocator(), dest, std::in_place, *src );
+              else
+                std::allocator_traits<Alloc>::construct( this->allocator(),
+                                                         reinterpret_cast<Tp*>( dest ),
+                                                         *src );
               ++src;
               ++dest;
               ++num_constructed;
@@ -2862,16 +2914,21 @@ namespace nest {
           } );
       }
     }
-    void fill_with( Entry* dest, const Tp& value, Skipfield count )
+    constexpr void fill_with( Entry* dest, const Tp& value, Skipfield count )
     {
-      if constexpr ( _trivially_constructible_v<const Tp&> )
-        std::uninitialized_fill_n( dest, count, value );
+      if ( _trivially_constructible_v<const Tp&> && !std::is_constant_evaluated() )
+        std::ranges::uninitialized_fill_n( dest, count, value );
       else {
         Skipfield num_constructed = 0;
         details::utils::attempt(
           [&] {
             do {
-              std::allocator_traits<Alloc>::construct( this->allocator(), dest, value );
+              if ( std::is_constant_evaluated() )
+                std::allocator_traits<Alloc>::construct( this->allocator(), dest, std::in_place, value );
+              else
+                std::allocator_traits<Alloc>::construct( this->allocator(),
+                                                         reinterpret_cast<Tp*>( dest ),
+                                                         value );
               ++dest;
               ++num_constructed;
             } while ( num_constructed < count );
@@ -2898,25 +2955,35 @@ namespace nest {
     }
 
     // Fill a batch data into an empty block and convert it into a hollow block (if count < capacity).
-    void fill_blank( Chunk blank, std::input_iterator auto& iter, Skipfield count )
+    constexpr void fill_blank( Chunk blank, std::input_iterator auto& iter, Skipfield count )
     {
       assert( count > 0 );
       assert( blank->occupied == 0 );
       assert( count <= blank->capacity );
       fill_with( std::to_address( blank->element ), iter, count );
-      std::memset( details::utils::pointer_cast<void*>( blank->skipfield ), 0, count * sizeof( Skipfield ) );
+      if ( std::is_constant_evaluated() )
+        std::fill_n( std::to_address( blank->skipfield ), count, 0 );
+      else
+        std::memset( details::utils::pointer_cast<void*>( blank->skipfield ),
+                     0,
+                     count * sizeof( Skipfield ) );
       blank->occupied = count;
       if ( count < blank->capacity )
         build_hole( blank, count, blank->capacity - count );
     }
     // Fill the empty blank with `const Tp&` and convert it into a hollow block (if count < capacity).
-    void fill_blank( Chunk blank, const Tp& value, Skipfield count )
+    constexpr void fill_blank( Chunk blank, const Tp& value, Skipfield count )
     {
       assert( count > 0 );
       assert( blank->occupied == 0 );
       assert( count <= blank->capacity );
       fill_with( std::to_address( blank->element ), value, count );
-      std::memset( details::utils::pointer_cast<void*>( blank->skipfield ), 0, count * sizeof( Skipfield ) );
+      if ( std::is_constant_evaluated() )
+        std::fill_n( std::to_address( blank->skipfield ), count, 0 );
+      else
+        std::memset( details::utils::pointer_cast<void*>( blank->skipfield ),
+                     0,
+                     count * sizeof( Skipfield ) );
       blank->occupied = static_cast<Skipfield>( count );
       if ( count < blank->capacity )
         build_hole( blank, count, blank->capacity - count );
@@ -2928,11 +2995,14 @@ namespace nest {
     constexpr void fill_from( Iterator<Const> cursor, size_type total_size )
     {
       assert( empty() == true );
+      if ( total_size == 0 )
+        return;
       if ( vacuum_ != nullptr ) {
         auto [list, num_transferred] = migrate( vacuum_, cursor );
         if ( list->occupied < list->capacity )
           add_hollow( hollow_, list );
         concat( head_, list );
+        occupied_ += num_transferred;
         total_size -= num_transferred;
       }
       details::utils::attempt(
@@ -2944,6 +3014,7 @@ namespace nest {
             if ( list->occupied < list->capacity )
               add_hollow( hollow_, list );
             concat( head_, list );
+            occupied_ += total_size;
             capacity_ += new_capacity;
           }
         },
@@ -2953,17 +3024,21 @@ namespace nest {
     // Introduce elements into current hive, the Source is either a forward iterator or const Tp&.
     template<typename Source>
       requires std::same_as<std::decay_t<Source>, Tp> || std::input_iterator<std::decay_t<Source>>
-    void introduce( Source&& source, size_type count )
+    constexpr void introduce( Source&& source, size_type count )
     {
       if ( hollow_ != nullptr ) {
         auto hole = Muncher::from( hollow_ );
         while ( true ) {
           const auto num_constructed = (std::min<size_type>)( hole.rest(), count );
           fill_with( std::to_address( hole.element_ ), source, num_constructed );
-          std::memset( details::utils::pointer_cast<void*>( hole.block_->skipfield ),
-                       0,
-                       num_constructed * sizeof( Skipfield ) );
+          if ( std::is_constant_evaluated() )
+            std::fill_n( std::to_address( hole.skipfield_ ), num_constructed, 0 );
+          else
+            std::memset( details::utils::pointer_cast<void*>( hole.skipfield_ ),
+                         0,
+                         num_constructed * sizeof( Skipfield ) );
           hole.block_->occupied += num_constructed;
+          occupied_ += num_constructed;
           count -= num_constructed;
           if ( !hole.advance( num_constructed ) ) {
             assert( hole.block_->occupied == hole.block_->capacity );
@@ -3092,8 +3167,8 @@ namespace nest {
         [&] {
           auto iter = begin();
           do
-            tail = relocate( tail, iter, occupied_ );
-          while ( tail < buffer + occupied_ );
+            tail = relocate( tail, iter, ( std::numeric_limits<Skipfield>::max )() );
+          while ( tail < buffer + occupied_ && ( !iter.exhausted() || iter.next() ) );
           assert( tail == buffer + occupied_ );
           std::ranges::sort( buffer, buffer + occupied_, std::forward<Comp>( comp ) );
 
@@ -3197,10 +3272,10 @@ namespace nest {
           const auto full          = first.block_->occupied == first.block_->capacity;
           if ( satisfied && !within_block )
             hive.remove( first );
-          else if ( satisfied )
-            hive.remove( first, std::next( last ) );
-          else
+          else {
+            assert( satisfied == false );
             hive.remove( first, last );
+          }
           if ( first.block_->occupied == 0 ) {
             if ( !full )
               remove_hollow( hive.hollow_, first.block_ );
@@ -3215,7 +3290,7 @@ namespace nest {
           }
           hive.occupied_ -= currently_erased;
           total_erased += currently_erased;
-          if ( !within_block && no_more_block )
+          if ( no_more_block )
             break;
           currently_erased = 0;
         }
